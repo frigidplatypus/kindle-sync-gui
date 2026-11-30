@@ -1,0 +1,64 @@
+<!doctype html>
+<!--
+  Representative read.amazon.com/notebook DOM (library + one highlight page),
+  written to mirror the frozen selectors in src-tauri/src/amazon.rs (`sel`).
+  Synthetic but selector-true: tests/notebook fixture checks pin that the
+  scrape JS builders still target exactly this structure. Re-capture from the
+  live page when Amazon DOM drifts, then update `sel` consts to match.
+-->
+<html>
+  <head><title>Notes - Kindle</title></head>
+  <body>
+    <!-- library landing -->
+    <div class="kp-notebook-library">
+      <div class="kp-notebook-library-each-book" id="B0ABC12345">
+        <img class="kp-notebook-cover-image" src="https://m.media-amazon.com/images/I/51abcdefgLL._SX1024_.jpg" />
+        <h2 class="kp-notebook-searchable">Show Your Work!</h2>
+        <p class="kp-notebook-searchable">Author:  Austin Kleon</p>
+        <input id="kp-notebook-annotated-date-B0ABC12345" value="October 24, 2021" />
+      </div>
+      <div class="kp-notebook-library-each-book" id="B0XYZ98765">
+        <img class="kp-notebook-cover-image" src="https://m.media-amazon.com/images/I/51zyxwvutLL._SY300_.jpg" />
+        <h2 class="kp-notebook-searchable">The Art of Learning</h2>
+        <p class="kp-notebook-searchable">Author:  Josh Waitzkin</p>
+        <input id="kp-notebook-annotated-date-B0XYZ98765" value="March 2, 2023" />
+      </div>
+    </div>
+
+    <!-- book annotation page -->
+    <div class="kp-notebook-annotations">
+      <input class="kp-notebook-content-limit-state" value="cl-abc" />
+      <input class="kp-notebook-annotations-next-page-start" value="" />
+
+      <div class="a-row a-spacing-base">
+        <div id="annotationNoteHeader">Location 123 · page 18</div>
+        <div class="kp-notebook-highlight kp-notebook-highlight-yellow" id="highlight">
+          When people like you, they see the best in you.
+        </div>
+        <div id="note">Use for the intro<br />section.</div>
+        <input id="kp-annotation-location" value="123" />
+      </div>
+
+      <div class="a-row a-spacing-base">
+        <div id="annotationNoteHeader">Location 456</div>
+        <div class="kp-notebook-highlight kp-notebook-highlight-blue" id="highlight">
+          Process is better than product.
+        </div>
+        <input id="kp-annotation-location" value="456" />
+      </div>
+
+      <div class="a-row a-spacing-base">
+        <div id="annotationNoteHeader">page 12</div>
+        <div class="kp-notebook-highlight kp-notebook-highlight-green" id="highlight">
+          Soft zone, hard work.
+        </div>
+        <input id="kp-annotation-location" value="" />
+      </div>
+
+      <!-- rows with neither text nor note are skipped -->
+      <div class="a-row a-spacing-base">
+        <div class="kp-notebook-highlight kp-notebook-highlight-yellow" id="highlight">   </div>
+      </div>
+    </div>
+  </body>
+</html>

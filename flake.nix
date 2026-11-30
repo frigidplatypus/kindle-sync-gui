@@ -1,0 +1,118 @@
+{
+  description = "Kindle Sync — desktop Kindle notebook → SilverBullet sync";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems f;
+
+      # Same desktop dep set as ~/development/nix/nix_packages/outl-dev (WebKitGTK stack).
+      linuxDeps = pkgs: with pkgs; [
+        webkitgtk_4_1
+        gtk3
+        cairo
+        gdk-pixbuf
+        glib
+        dbus
+        openssl
+        libsoup_3
+        librsvg
+        libappindicator-gtk3
+      ];
+
+      frontend = pkgs: pkgs.buildNpmPackage {
+        pname = "kindle-sync-gui-frontend";
+        version = "0.1.0";
+        src = pkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter =
+            path: _type:
+            builtins.any (p: pkgs.lib.hasPrefix p (toString path)) [
+              (toString ./package.json)
+              (toString ./package-lock.json)
+              (toString ./tsconfig.json)
+              (toString ./vite.config.ts)
+              (toString ./index.html)
+              (toString ./src)
+            ];
+        };
+        npmDepsHash = "sha256-nKJtSTMPFYUTkSvsIOb1V0daJIPwrqlYaME/tKZd6G0=";
+        dontNpmBuild = true;
+      };
+
+      package = pkgs:
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "kindle-sync-gui";
+          version = "0.1.0";
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter =
+              path: _type:
+              !(pkgs.lib.hasSuffix "/target" (toString path))
+              && !pkgs.lib.hasPrefix "${toString ./src-tauri/target}" (toString path);
+          };
+
+          buildAndTestSubdir = "src-tauri";
+          cargoLock.lockFile = ./src-tauri/Cargo.lock;
+          cargoHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+          cargoBuildFlags = [
+            "--features"
+            "tauri/custom-protocol"
+          ];
+
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            makeWrapper
+            wrapGAppsHook3
+            gobject-introspection
+            desktop-file-utils
+          ];
+          buildInputs = linuxDeps pkgs;
+
+          # Vanilla TS/Vite frontend lands where tauri.conf.json
+          # (frontendDist = "../dist") looks for it, relative to src-tauri/.
+          preBuild = ''
+            mkdir -p dist
+            cp -r ${frontend pkgs}/* dist/
+          '';
+
+          postInstall = ''
+            wrapProgram $out/bin/kindle-sync-gui \
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.glib pkgs.dbus ]}
+          '';
+
+          doCheck = true;
+        };
+    in
+    {
+      packages = forAllSystems (system: {
+        default = package nixpkgs.legacyPackages.${system};
+      });
+
+      devShells = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          default = pkgs.mkShell {
+            packages = with pkgs; [
+              cargo
+              rustc
+              nodejs_22
+              pkg-config
+              nix-prefetch
+            ];
+            buildInputs = linuxDeps pkgs ++ [ pkgs.cargo ];
+            shellHook = ''
+              export WEBKIT_DISABLE_COMPOSITING_MODE=1
+              export WEBKIT_DISABLE_DMABUF_RENDERER=1
+            '';
+          };
+        });
+
+      formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt-rfc-style);
+    };
+}

@@ -1,0 +1,48 @@
+{
+  "fetched_at": "2026-11-29T12:00:00Z",
+  "source": "read.amazon.com/notebook",
+  "books": [
+    {
+      "asin": "B0ABC12345",
+      "title": "Show Your Work!",
+      "author": "Austin Kleon",
+      "cover_url": "https://m.media-amazon.com/images/I/51abcdefgLL._SX1024_.jpg",
+      "last_annotated": "October 24, 2021",
+      "highlights": [
+        {
+          "id": "h9f8a7b6c_l000123",
+          "text": "When people like you, they see the best in you.",
+          "note": "Use for the intro section.",
+          "location": "123",
+          "page": "18",
+          "color": "yellow"
+        },
+        {
+          "id": "h1a2b3c4_l000456",
+          "text": "Process is better than product.",
+          "note": "",
+          "location": "456",
+          "page": null,
+          "color": "blue"
+        }
+      ]
+    },
+    {
+      "asin": "B0XYZ98765",
+      "title": "The Art of Learning",
+      "author": "Josh Waitzkin",
+      "cover_url": "https://m.media-amazon.com/images/I/51zyxwvutLL._SX1024_.jpg",
+      "last_annotated": "March 2, 2023",
+      "highlights": [
+        {
+          "id": "h5d6e7f8_l000078",
+          "text": "Soft zone, hard work.",
+          "note": "",
+          "location": "78",
+          "page": "12",
+          "color": "green"
+        }
+      ]
+    }
+  ]
+}

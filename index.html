@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Kindle Sync</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Kindle Sync</h1>
+      <section id="preferences">
+        <h2>SilverBullet space</h2>
+        <label>Base URL
+          <input id="baseUrl" type="text" placeholder="http://localhost:3002" spellcheck="false" />
+        </label>
+        <label>API key
+          <input id="apiKey" type="password" placeholder="server API key" spellcheck="false" />
+        </label>
+        <label>Data path
+          <input id="dataPath" type="text" placeholder="kindle/kindle-highlights.json" spellcheck="false" />
+        </label>
+        <p class="hint">Data path must not start with <code>.</code> on SilverBullet 2.12.1+.</p>
+        <fieldset id="books">
+          <legend>Book filter (empty = all books)</legend>
+          <ul id="bookList"></ul>
+          <p class="hint" id="bookListEmpty">Sign in to load your book list.</p>
+        </fieldset>
+        <div class="row">
+          <button id="signIn" type="button">Sign in to Amazon</button>
+          <button id="testConn" type="button">Test connection</button>
+        </div>
+      </section>
+      <section id="sync">
+        <button id="startSync" type="button" class="primary">Sync now</button>
+        <p id="status">Ready.</p>
+        <p class="hint" id="lastSync"></p>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
