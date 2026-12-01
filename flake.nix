@@ -40,7 +40,15 @@
             ];
         };
         npmDepsHash = "sha256-nKJtSTMPFYUTkSvsIOb1V0daJIPwrqlYaME/tKZd6G0=";
-        dontNpmBuild = true;
+        # `npm run build` (tsc && vite build) lands in dist/; publish that at
+        # $out root so frontendDist = "../dist" finds index.html there.
+        installPhase = ''
+          runHook preInstall
+          test -f dist/index.html
+          mkdir -p $out
+          cp -r dist/* $out/
+          runHook postInstall
+        '';
       };
 
       package = pkgs:
@@ -101,6 +109,7 @@
             packages = with pkgs; [
               cargo
               rustc
+              cargo-tauri
               nodejs_22
               pkg-config
               nix-prefetch
