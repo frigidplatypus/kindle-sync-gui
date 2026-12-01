@@ -43,16 +43,13 @@
         };
         npmDepsHash = "sha256-nKJtSTMPFYUTkSvsIOb1V0daJIPwrqlYaME/tKZd6G0=";
 
-        # tsc (typecheck) + vite build → ./dist
-        buildPhase = ''
-          runHook preBuild
-          npm run build
-          runHook postBuild
-        '';
+        # default buildPhase runs `npm run build` (tsc && vite) → dist/;
+        # publish at $out root so frontendDist = "../dist" finds index.html.
         installPhase = ''
           runHook preInstall
+          test -f dist/index.html
           mkdir -p $out
-          cp -r dist $out/dist
+          cp -r dist/* $out/
           runHook postInstall
         '';
       };
@@ -92,7 +89,7 @@
           # at launch — fail the build instead.
           preBuild = ''
             rm -rf dist
-            cp -r ${frontend pkgs}/dist dist
+            cp -r ${frontend pkgs} dist
             test -f dist/index.html || {
               echo "ERROR: frontend dist has no index.html (contents:"
               find dist -maxdepth 2 | sort
@@ -122,6 +119,7 @@
             packages = with pkgs; [
               cargo
               rustc
+              cargo-tauri
               nodejs_22
               pkg-config
               nix-prefetch
