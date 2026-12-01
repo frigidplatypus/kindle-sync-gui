@@ -124,8 +124,48 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "kindle-sync-gui — desktop Kindle notebook → SilverBullet sync.\n\
+             \n\
+             GUI app; no runtime arguments. Launch diagnostics on stderr when\n\
+             KYNC_VERBOSE=1 (or -v): embedded frontend assets, config/data/\n\
+             session-profile paths. Blank window on NixOS/Wayland:\n\
+             WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1\n\
+             (devShell exports both)."
+        );
+        return;
+    }
+
+    // CLI launch debugging: `nix run .` / packaged binary print their boot
+    // state to stderr; a GUI-only failure ("asset not found: index.html")
+    // then self-diagnoses instead of showing a blank webview.
+    let verbose = std::env::var("KYNC_VERBOSE").is_ok()
+        || args.iter().any(|a| a == "-v" || a == "--verbose");
+    let log = |msg: String| eprintln!("[kindle-sync-gui] {msg}");
+    let context = tauri::generate_context!();
+    if verbose {
+        let assets = context.assets();
+        let count = assets.iter().count();
+        match assets
+            .iter()
+            .find(|(key, _)| key.ends_with("index.html"))
+            .map(|(_, bytes)| bytes.len())
+        {
+            Some(len) => log(format!(
+                "frontend ok: {count} embedded assets, entry index.html = {len} B"
+            )),
+            None => log(format!(
+                "frontend BROKEN: index.html not embedded ({count} assets). \
+                 nix builds copy dist/ into src-tauri/ preBuild (flake.nix) — \
+                 dist was empty; rebuild with `nix build`"
+            )),
+        }
+    }
+
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let dirs = Dirs {
                 config_dir: app.path().app_config_dir()?,
                 data_dir: app.path().app_data_dir()?,
@@ -133,6 +173,14 @@ fn main() {
             };
             std::fs::create_dir_all(&dirs.config_dir)?;
             std::fs::create_dir_all(&dirs.data_dir)?;
+            if verbose {
+                log(format!("config dir  {}", dirs.config_dir.display()));
+                log(format!("data dir    {}", dirs.data_dir.display()));
+                log(format!(
+                    "session dir {} (Amazon login profile)",
+                    AppConfig::profile_dir(&dirs.local_data).display()
+                ));
+            }
             app.manage(AppState {
                 dirs,
                 sync_lock: Mutex::new(()),
@@ -147,7 +195,7 @@ fn main() {
             test_connection,
             start_sync
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Kindle Sync");
 }
 

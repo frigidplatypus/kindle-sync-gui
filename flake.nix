@@ -23,6 +23,8 @@
         libappindicator-gtk3
       ];
 
+      # Vanilla TS/Vite build. $out = { dist } only: the Rust package embeds
+      # exactly what tauri.conf.json (frontendDist = "../dist") points at.
       frontend = pkgs: pkgs.buildNpmPackage {
         pname = "kindle-sync-gui-frontend";
         version = "0.1.0";
@@ -40,7 +42,19 @@
             ];
         };
         npmDepsHash = "sha256-nKJtSTMPFYUTkSvsIOb1V0daJIPwrqlYaME/tKZd6G0=";
-        dontNpmBuild = true;
+
+        # tsc (typecheck) + vite build → ./dist
+        buildPhase = ''
+          runHook preBuild
+          npm run build
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p $out
+          cp -r dist $out/dist
+          runHook postInstall
+        '';
       };
 
       package = pkgs:
@@ -74,9 +88,16 @@
 
           # Vanilla TS/Vite frontend lands where tauri.conf.json
           # (frontendDist = "../dist") looks for it, relative to src-tauri/.
+          # Tripwire: an empty dist embeds as "asset not found: index.html"
+          # at launch — fail the build instead.
           preBuild = ''
-            mkdir -p dist
-            cp -r ${frontend pkgs}/* dist/
+            rm -rf dist
+            cp -r ${frontend pkgs}/dist dist
+            test -f dist/index.html || {
+              echo "ERROR: frontend dist has no index.html (contents:"
+              find dist -maxdepth 2 | sort
+              exit 1
+            }
           '';
 
           postInstall = ''
