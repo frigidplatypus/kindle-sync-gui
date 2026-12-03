@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-/// Data file pushed to the SilverBullet space (`kindle/kindle-highlights.json`).
-/// Shape frozen by `fixtures/kindle-highlights.sample.json`; `library/KindleSync.md`
-/// merges on `^## (h[0-9a-f]{8}_l\d{6})$` anchors, so every field here is contract.
+/// Scrape result: Amazon notebook → highlight data. Internal only — the app
+/// renders this into markdown pages (`pages.rs`) and pushes those; it is no
+/// longer serialized into the space. Shape pinned by
+/// `fixtures/kindle-highlights.sample.json`; the `highlight_id` anchors in
+/// user pages are the contract.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataFile {
     pub fetched_at: String,
