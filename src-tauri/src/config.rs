@@ -4,36 +4,127 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// App-owned config at `app_config_dir/config.json` (never the tauri store).
+/// Wire format is camelCase, matching the UI and the README; snake_case keys
+/// from earlier builds still load.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AppConfig {
     pub space: SpaceConfig,
     pub amazon: AmazonConfig,
+    pub frontmatter: FrontmatterConfig,
     pub ui: UiState,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct SpaceConfig {
+    #[serde(alias = "base_url")]
     pub base_url: String,
+    #[serde(alias = "api_key")]
     pub api_key: String,
-    /// Space-relative, e.g. `kindle/kindle-highlights.json`.
-    /// Must NOT be dot-prefixed for SilverBullet >= 2.12.1 (dot paths refused on /.fs/).
-    pub data_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AmazonConfig {
     /// Empty = all books; otherwise only these asins sync.
+    #[serde(alias = "book_filter")]
     pub book_filter: Vec<String>,
 }
 
+/// Front matter rendering preferences — edited in the app, never in the space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FrontmatterConfig {
+    /// Page folder for book pages, e.g. `Kindle` → `Kindle/<Book>`.
+    #[serde(alias = "book_folder")]
+    pub book_folder: String,
+    /// Dashboard page listing synced books.
+    #[serde(alias = "dashboard_page")]
+    pub dashboard_page: String,
+    /// `bookTag:` value on newly created pages; an existing page keeps its
+    /// own tag when merging.
+    #[serde(alias = "book_tag")]
+    pub book_tag: String,
+    /// Author pages live under this prefix, e.g. `author/` → `[[author/Name]]`.
+    #[serde(alias = "author_prefix")]
+    pub author_prefix: String,
+    /// false → author rendered as plain quoted text, no wikilink.
+    #[serde(alias = "author_as_link")]
+    pub author_as_link: bool,
+}
+
+impl Default for FrontmatterConfig {
+    fn default() -> Self {
+        Self {
+            book_folder: "Kindle".to_string(),
+            dashboard_page: "Kindle".to_string(),
+            book_tag: "kindle/book".to_string(),
+            author_prefix: "author/".to_string(),
+            author_as_link: true,
+        }
+    }
+}
+
+impl FrontmatterConfig {
+    /// Trim slashes; empties fall back to defaults so paths stay valid.
+    pub fn normalized(&self) -> Self {
+        let clean = |s: &str, fallback: &str| {
+            let t = s.trim().trim_matches('/');
+            if t.is_empty() {
+                fallback.to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let d = Self::default();
+        Self {
+            book_folder: clean(&self.book_folder, &d.book_folder),
+            dashboard_page: clean(&self.dashboard_page, &d.dashboard_page),
+            book_tag: if self.book_tag.trim().is_empty() {
+                d.book_tag
+            } else {
+                self.book_tag.trim().to_string()
+            },
+            author_prefix: if self.author_prefix.trim().is_empty() {
+                d.author_prefix
+            } else if self.author_prefix.trim().ends_with('/') {
+                self.author_prefix.trim().to_string()
+            } else {
+                format!("{}/", self.author_prefix.trim())
+            },
+            author_as_link: self.author_as_link,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct UiState {
+    #[serde(alias = "last_sync_at")]
     pub last_sync_at: Option<String>,
+    #[serde(alias = "last_sync_status")]
     pub last_sync_status: Option<String>,
+}
+
+impl SpaceConfig {
+    /// Space URL as the user typed it, canonicalized for `/.fs/` and `/.ping`:
+    /// scheme defaulted, path prefix kept (e.g. `https://host/notes`), trailing
+    /// slash and stray whitespace dropped.
+    pub fn normalized(&self) -> Self {
+        let base = self.base_url.trim().trim_end_matches('/').to_string();
+        let base = if base.contains("://") {
+            base
+        } else if base.starts_with("localhost") {
+            format!("http://{base}")
+        } else {
+            format!("https://{base}")
+        };
+        Self {
+            base_url: base,
+            api_key: self.api_key.trim().to_string(),
+        }
+    }
 }
 
 impl Default for SpaceConfig {
@@ -41,7 +132,6 @@ impl Default for SpaceConfig {
         Self {
             base_url: "http://localhost:3002".to_string(),
             api_key: String::new(),
-            data_path: "kindle/kindle-highlights.json".to_string(),
         }
     }
 }
@@ -51,6 +141,7 @@ impl Default for AppConfig {
         Self {
             space: SpaceConfig::default(),
             amazon: AmazonConfig::default(),
+            frontmatter: FrontmatterConfig::default(),
             ui: UiState::default(),
         }
     }
@@ -92,15 +183,58 @@ impl AppConfig {
 mod tests {
     use super::*;
 
+    /// Per-test directory: cargo runs tests on parallel threads, one shared
+    /// PID-keyed dir would let them clobber each other.
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("kync-cfg-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn camel_case_wire_format_matches_the_ui() {
+        let json = serde_json::to_string(&AppConfig::default()).unwrap();
+        for key in [
+            "\"baseUrl\"",
+            "\"apiKey\"",
+            "\"bookFolder\"",
+            "\"dashboardPage\"",
+            "\"bookTag\"",
+            "\"authorPrefix\"",
+            "\"authorAsLink\"",
+        ] {
+            assert!(json.contains(key), "{key} missing: {json}");
+        }
+        assert!(!json.contains("base_url"), "snake_case leaked: {json}");
+    }
+
+    #[test]
+    fn legacy_snake_case_files_still_load() {
+        let dir = temp_dir("legacy");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"space":{"base_url":"https://legacy.example","api_key":"k"},"amazon":{"book_filter":["B1"]}}"#,
+        )
+        .unwrap();
+        let cfg = AppConfig::load(&dir);
+        assert_eq!(cfg.space.base_url, "https://legacy.example");
+        assert_eq!(cfg.space.api_key, "k");
+        assert_eq!(cfg.amazon.book_filter, vec!["B1".to_string()]);
+        assert_eq!(cfg.frontmatter, FrontmatterConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn defaults_round_trip_and_missing_file_is_default() {
-        let dir = std::env::temp_dir().join(format!("kync-cfg-{}", std::process::id()));
+        let dir = temp_dir("roundtrip");
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(AppConfig::load(&dir), AppConfig::default());
 
         let mut cfg = AppConfig::default();
         cfg.space.api_key = "silverbullet".into();
         cfg.amazon.book_filter = vec!["B0ABC12345".into()];
+        cfg.frontmatter.book_tag = "kindle/scifi".into();
+        cfg.frontmatter.author_as_link = false;
         cfg.save(&dir).unwrap();
         let loaded = AppConfig::load(&dir);
         assert_eq!(loaded, cfg);
@@ -111,5 +245,46 @@ mod tests {
             "/x/local/amazon-profile"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frontmatter_preferences_canonicalize() {
+        let d = FrontmatterConfig::default().normalized();
+        assert_eq!(
+            (d.book_folder.as_str(), d.book_tag.as_str()),
+            ("Kindle", "kindle/book")
+        );
+        let messy = FrontmatterConfig {
+            book_folder: " /Library/ ".into(),
+            dashboard_page: String::new(),
+            book_tag: " tag ".into(),
+            author_prefix: "people".into(),
+            author_as_link: false,
+        }
+        .normalized();
+        assert_eq!(messy.book_folder, "Library");
+        assert_eq!(messy.dashboard_page, "Kindle", "empty falls back");
+        assert_eq!(messy.book_tag, "tag");
+        assert_eq!(messy.author_prefix, "people/", "slash enforced for links");
+        assert!(!messy.author_as_link);
+    }
+
+    #[test]
+    fn space_url_canonicalizes() {
+        let n = |u: &str| SpaceConfig {
+            base_url: u.into(),
+            api_key: "k".into(),
+        }
+        .normalized();
+        assert_eq!(
+            n("https://notes.fluffy-rooster.ts.net/notes/").base_url,
+            "https://notes.fluffy-rooster.ts.net/notes"
+        );
+        assert_eq!(
+            n("notes.fluffy-rooster.ts.net/notes").base_url,
+            "https://notes.fluffy-rooster.ts.net/notes"
+        );
+        assert_eq!(n("localhost:3002").base_url, "http://localhost:3002");
+        assert_eq!(n("  http://localhost:3002  ").base_url, "http://localhost:3002");
     }
 }
