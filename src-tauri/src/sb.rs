@@ -1,23 +1,25 @@
-//! SilverBullet `.fs` HTTP push with mandatory conditional writes.
+//! SilverBullet `.fs` HTTP page transport with mandatory conditional writes.
 //!
-//! Server requirement (user-set): the space MUST support ETag conditional
-//! writes (2.11.0+). 2.9.0 sends no ETag on GET and ignores If-Match → sync
-//! aborts with an upgrade message; there is deliberately no unconditional-PUT
-//! fallback. ETag values pass through verbatim (SB quotes them).
+//! The app pushes markdown pages (not a data blob): read existing page →
+//! merge locally → `PUT` with `If-Match`. Server requirement: ETag
+//! conditional writes (2.11.0+); older servers ignore preconditions and sync
+//! aborts with an upgrade message — deliberately no unconditional-PUT
+//! fallback. `If-Match` carries the revision: SB 3.x compares it against
+//! `X-SilverBullet-Revision` (`"sha256:…"`), never the `ETag`
+//! (`"sha256-typed:…"`) — echoing the ETag verbatim always 412s.
 
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum SbError {
-    #[error("SilverBullet server too old (no ETag): upgrade to >=2.11.0 (avoid 2.12.1+ for dot-prefixed dataPath, or keep dotless path)")]
+    #[error("SilverBullet server too old (no ETag): upgrade to >=2.11.0 for conditional writes")]
     TooOld,
     #[error("SilverBullet request failed: {0}")]
     Transport(String),
-    #[error("SilverBullet conflict resolution failed after retry")]
-    Conflict,
-    #[error("SilverBullet read-back hash mismatch after push")]
-    Verify,
+    #[error("SilverBullet conflict unresolved after retry: {0}")]
+    Conflict(String),
+    #[error("SilverBullet read-back mismatch after push: {0}")]
+    Verify(String),
     #[error("SilverBullet space unreachable or bad credentials: {0}")]
     Unreachable(String),
 }
@@ -40,27 +42,17 @@ impl SbClient {
         }
     }
 
-    fn fs_url(&self, path: &str) -> String {
-        format!("{}/.fs/{}", self.base, path.trim_start_matches('/'))
+    /// Space page name (e.g. `Kindle/Book`) → `.fs` URL of its `.md` file.
+    fn fs_url(&self, page: &str) -> String {
+        format!("{}/.fs/{}.md", self.base, page.trim_start_matches('/'))
     }
 
-    fn get(&self, url: String) -> reqwest::RequestBuilder {
-        self.http.get(url).bearer_auth(&self.api_key)
-    }
-
-    /// Reachability + capability probe for "Test connection".
-    /// Returns a human report; errors are the user-facing diagnosis.
-    pub async fn probe(&self, data_path: &str) -> Result<String, SbError> {
-        let ping = self
-            .get(format!("{}/.ping", self.base))
-            .send()
-            .await
-            .map_err(|e| SbError::Unreachable(e.to_string()))?;
-        if !ping.status().is_success() {
-            return Err(SbError::Unreachable(format!("/.ping → {}", ping.status())));
-        }
+    /// GET a page: `Ok(None)` = 404 (create-on-write), ETag for re-write.
+    async fn read(&self, page: &str) -> Result<Option<(String, String)>, SbError> {
         let resp = self
-            .get(self.fs_url(data_path))
+            .http
+            .get(self.fs_url(page))
+            .bearer_auth(&self.api_key)
             .send()
             .await
             .map_err(|e| SbError::Transport(e.to_string()))?;
@@ -68,98 +60,122 @@ impl SbClient {
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(SbError::Unreachable("401 — check API key".into()));
         }
-        let etag = etag_of(&resp);
-        match (status.as_u16(), etag) {
-            (404, _) => Ok(format!(
-                "Space reachable (Bearer ok); {data_path} not present yet (create-on-write path). ETag support: confirmed on write flow."
-            )),
-            (_, Some(tag)) => Ok(format!("Space reachable, conditional writes ok (ETag {tag})")),
-            (_, None) if status.is_success() => Err(SbError::TooOld),
-            (code, _) => Err(SbError::Transport(format!("GET /.fs → {code}"))),
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
         }
+        if !status.is_success() {
+            return Err(SbError::Transport(format!("GET /.fs → {status}")));
+        }
+        let etag = revision_of(&resp).ok_or(SbError::TooOld)?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| SbError::Transport(e.to_string()))?;
+        Ok(Some((text, etag)))
     }
 
-    /// Push `bytes` to `data_path`. GET → If-Match → PUT; missing ETag aborts.
-    /// 412 → re-GET → re-PUT once; second 412 fails. Read-back hash must match.
-    pub async fn push(&self, data_path: &str, bytes: &[u8]) -> Result<(), SbError> {
-        let url = self.fs_url(data_path);
-
-        let mut etag = match self.get(url.clone()).send().await {
-            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => None,
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    return Err(SbError::Transport(format!("GET /.fs → {}", resp.status())));
-                }
-                Some(etag_of(&resp).ok_or(SbError::TooOld)?)
-            }
-            Err(e) => return Err(SbError::Transport(e.to_string())),
-        };
-
-        // Second attempt only after a 412 (someone else wrote in between).
-        for attempt in 0..2u8 {
-            let mut put = self
-                .http
-                .put(&url)
-                .bearer_auth(&self.api_key)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(bytes.to_vec());
-            if let Some(tag) = &etag {
-                put = put.header("If-Match", tag); // verbatim wire form, never synthesized
-            }
-            let resp = put.send().await.map_err(|e| SbError::Transport(e.to_string()))?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::PRECONDITION_FAILED {
-                if attempt == 1 {
-                    return Err(SbError::Conflict);
-                }
-                let resp = self
-                    .get(url.clone())
-                    .send()
-                    .await
-                    .map_err(|e| SbError::Transport(e.to_string()))?;
-                etag = Some(etag_of(&resp).ok_or(SbError::TooOld)?);
-                continue;
-            }
-            if !(status.is_success()) {
-                return Err(SbError::Transport(format!("PUT /.fs → {status}")));
-            }
-            break;
+    /// PUT with the caller's ETag (none → create). `true` = 412 conflict.
+    async fn put(&self, page: &str, text: &str, etag: Option<&str>) -> Result<(), SbError> {
+        let mut put = self
+            .http
+            .put(self.fs_url(page))
+            .bearer_auth(&self.api_key)
+            .header(reqwest::header::CONTENT_TYPE, "text/markdown")
+            .body(text.to_string());
+        if let Some(tag) = etag {
+            put = put.header("If-Match", tag); // verbatim wire form, never synthesized
         }
-
-        self.verify(&url, bytes).await
-    }
-
-    async fn verify(&self, url: &str, bytes: &[u8]) -> Result<(), SbError> {
-        let resp = self
-            .get(url.to_string())
+        let resp = put
             .send()
             .await
             .map_err(|e| SbError::Transport(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(SbError::Verify);
+        let status = resp.status();
+        if status == reqwest::StatusCode::PRECONDITION_FAILED {
+            return Err(SbError::Conflict(page.to_string()));
         }
-        let got: Vec<u8> = resp
-            .bytes()
-            .await
-            .map_err(|e| SbError::Transport(e.to_string()))?
-            .to_vec();
-        if sha256(&got) != sha256(bytes) {
-            return Err(SbError::Verify);
+        if !status.is_success() {
+            return Err(SbError::Transport(format!("PUT /.fs → {status}")));
         }
         Ok(())
     }
+
+    /// Read → merge (`render` receives current text, `None` = absent) →
+    /// conditional PUT with the ETag read together with that text. Re-merges
+    /// on 412 (a page open in SilverBullet's editor bumps revisions under
+    /// us; the merge is deterministic given live text, so this converges),
+    /// then fails loud. Read-back must match the bytes we sent.
+    pub async fn sync_page<F>(&self, page: &str, mut render: F) -> Result<String, SbError>
+    where
+        F: FnMut(Option<&str>) -> String,
+    {
+        const ATTEMPTS: u8 = 5;
+        for attempt in 0..ATTEMPTS {
+            debug!("sync_page {page}: attempt {}", attempt + 1);
+            let (current, etag) = match self.read(page).await? {
+                Some((text, tag)) => (Some(text), Some(tag)),
+                None => (None, None),
+            };
+            let text = render(current.as_deref());
+            match self.put(page, &text, etag.as_deref()).await {
+                Err(SbError::Conflict(_)) if attempt + 1 < ATTEMPTS => {
+                    warn!("412 on {page} (concurrent edit), re-merging ({}/{ATTEMPTS})", attempt + 2);
+                    continue;
+                }
+                other => other?,
+            }
+            let read_back = self
+                .read(page)
+                .await?
+                .map(|(text, _)| text)
+                .unwrap_or_default();
+            if read_back != text {
+                return Err(SbError::Verify(page.to_string()));
+            }
+            return Ok(text);
+        }
+        Err(SbError::Conflict(page.to_string()))
+    }
+
+    /// Reachability + capability probe for "Test connection": `/.ping` plus
+    /// one page GET (404 still proves Bearer + `.fs` routing are live).
+    pub async fn probe(&self, page: &str) -> Result<String, SbError> {
+        let ping = self
+            .http
+            .get(format!("{}/.ping", self.base))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|e| SbError::Unreachable(e.to_string()))?;
+        if !ping.status().is_success() {
+            return Err(SbError::Unreachable(format!("/.ping → {}", ping.status())));
+        }
+        match self.read(page).await? {
+            Some((_, tag)) => Ok(format!("Space reachable, conditional writes ok (ETag {tag})")),
+            None => Ok(format!(
+                "Space reachable (Bearer ok); {page} not present yet (create-on-write). ETag support: confirmed on write flow."
+            )),
+        }
+    }
 }
 
-fn sha256(bytes: &[u8]) -> String {
-    crate::model::hex_lower(&Sha256::digest(bytes))
+/// Current page text, `None` when absent.
+pub async fn read_page(client: &SbClient, page: &str) -> Result<Option<String>, SbError> {
+    Ok(client.read(page).await?.map(|(text, _)| text))
 }
 
-/// ETag header verbatim (SB sends `"<hex>"`-quoted); pass through untouched.
-fn etag_of(resp: &reqwest::Response) -> Option<String> {
-    resp.headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+/// Conditional-write tag for a response: `X-SilverBullet-Revision` is what
+/// `If-Match` is compared against; fall back to the ETag hash with the
+/// `typed:` marker stripped for servers predating the revision header.
+fn revision_of(resp: &reqwest::Response) -> Option<String> {
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    header("x-silverbullet-revision").or_else(|| {
+        header("etag").map(|t| t.trim_matches('"').replace("sha256-typed:", "sha256:"))
+    })
 }
 
 #[cfg(test)]
@@ -167,10 +183,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fs_url_normalizes() {
-        let c = SbClient::new("http://localhost:3002/", "k");
-        assert_eq!(c.fs_url("kindle/x.json"), "http://localhost:3002/.fs/kindle/x.json");
-        assert_eq!(c.fs_url("/.hidden"), "http://localhost:3002/.fs/.hidden");
+    fn fs_url_maps_page_to_markdown_path() {
+        let c = SbClient::new("https://notes.example.com/notes/", "k");
+        assert_eq!(
+            c.fs_url("Kindle/Book"),
+            "https://notes.example.com/notes/.fs/Kindle/Book.md"
+        );
     }
 
     #[test]
@@ -178,29 +196,27 @@ mod tests {
         assert!(SbError::TooOld.to_string().contains("2.11.0"));
     }
 
-    #[test]
-    fn sha256_hex_lowercase() {
-        // empty-input hash is the fixed e3b0… string
-        assert_eq!(&sha256(b"")[..8], "e3b0c442");
-    }
-
     /// Round-trip against the local test space (docker
     /// silverbullet_testing, pinned 2.11.1, token `silverbullet`):
-    /// create (404 path, no If-Match) → conditional re-push (If-Match path)
-    /// → read-back verify. Opt-in: KYNC_LIVE=1 cargo test.
+    /// create-on-write → conditional re-push → read-back verify.
+    /// Opt-in: KYNC_LIVE=1 cargo test.
     #[tokio::test]
     async fn live_push_roundtrip() {
         if std::env::var("KYNC_LIVE").is_err() {
             return;
         }
         let c = SbClient::new("http://localhost:3002", "silverbullet");
-        let path = "kindle/sb-live-test.json";
+        let page = "kindle/sb-live-test";
 
-        c.push(path, br#"{"probe":1}"#).await.expect("create push");
-        // a server-side edit between syncs must force re-GET → new ETag → win
-        c.push(path, br#"{"probe":2}"#).await.expect("conditional push");
+        c.sync_page(page, |_| "# one\n".into())
+            .await
+            .expect("create push");
+        // a server-side edit between syncs must force re-merge on fresh text
+        c.sync_page(page, |_| "# two\n".into())
+            .await
+            .expect("conditional push");
 
-        let report = c.probe(path).await.expect("probe");
+        let report = c.probe(page).await.expect("probe");
         assert!(report.contains("ETag"), "{report}");
     }
 }
