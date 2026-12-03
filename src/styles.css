@@ -70,6 +70,17 @@ ul#bookList label {
   gap: 0.5rem;
   font-weight: 400;
 }
+
+label.check {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 400;
+}
+input[type="checkbox"] {
+  padding: 0;
+  accent-color: currentColor;
+}
 .row {
   display: flex;
   gap: 0.5rem;

@@ -3,36 +3,47 @@ import { invoke } from "@tauri-apps/api/core";
 interface SpaceConfig {
   baseUrl: string;
   apiKey: string;
-  dataPath: string;
+}
+interface FrontmatterConfig {
+  bookFolder: string;
+  dashboardPage: string;
+  bookTag: string;
+  authorPrefix: string;
+  authorAsLink: boolean;
 }
 interface AppConfig {
   space: SpaceConfig;
   amazon: { bookFilter: string[] };
+  frontmatter: FrontmatterConfig;
   ui: { lastSyncAt: string | null; lastSyncStatus: string | null };
 }
-interface LibraryBook {
-  asin: string;
-  title: string;
-  author: string;
+interface CacheSnapshot {
+  fetchedAt: string;
+  books: { asin: string; title: string }[];
 }
 type SyncReport = {
   books: number;
   highlights: number;
-  dataPath: string;
-  bytes: number;
+  pages: number;
 };
 
 const $ = <T extends HTMLElement>(id: string): T =>
   document.getElementById(id) as T;
 const baseUrl = $<HTMLInputElement>("baseUrl");
 const apiKey = $<HTMLInputElement>("apiKey");
-const dataPath = $<HTMLInputElement>("dataPath");
+const bookFolder = $<HTMLInputElement>("bookFolder");
+const dashboardPage = $<HTMLInputElement>("dashboardPage");
+const bookTag = $<HTMLInputElement>("bookTag");
+const authorPrefix = $<HTMLInputElement>("authorPrefix");
+const authorAsLink = $<HTMLInputElement>("authorAsLink");
 const bookList = $<HTMLUListElement>("bookList");
 const bookListEmpty = $("bookListEmpty");
 const signInBtn = $<HTMLButtonElement>("signIn");
+const refreshBtn = $<HTMLButtonElement>("refresh");
 const testConnBtn = $<HTMLButtonElement>("testConn");
 const startSyncBtn = $<HTMLButtonElement>("startSync");
 const statusEl = $("status");
+const dataInfoEl = $("dataInfo");
 const lastSyncEl = $("lastSync");
 
 let config: AppConfig;
@@ -46,13 +57,24 @@ function setStatus(msg: string, kind: "ok" | "err" | "busy" | "idle") {
 function renderConfig() {
   baseUrl.value = config.space.baseUrl;
   apiKey.value = config.space.apiKey;
-  dataPath.value = config.space.dataPath;
+  bookFolder.value = config.frontmatter.bookFolder;
+  dashboardPage.value = config.frontmatter.dashboardPage;
+  bookTag.value = config.frontmatter.bookTag;
+  authorPrefix.value = config.frontmatter.authorPrefix;
+  authorAsLink.checked = config.frontmatter.authorAsLink;
   lastSyncEl.textContent = config.ui.lastSyncAt
     ? `Last sync ${config.ui.lastSyncAt}: ${config.ui.lastSyncStatus ?? ""}`
     : "Never synced.";
 }
 
-function renderBooks(books: LibraryBook[]) {
+function renderCache(snapshot: CacheSnapshot | null) {
+  dataInfoEl.textContent = snapshot
+    ? `Local data: ${snapshot.books.length} books, downloaded ${snapshot.fetchedAt}`
+    : "No local data yet — sign in to download your notebook.";
+  renderBooks(snapshot ? snapshot.books : []);
+}
+
+function renderBooks(books: { asin: string; title: string }[]) {
   bookList.textContent = "";
   bookListEmpty.style.display = books.length ? "none" : "";
   const selected = new Set(config.amazon.bookFilter);
@@ -82,7 +104,13 @@ function saveBooks() {
 async function persist() {
   config.space.baseUrl = baseUrl.value.trim();
   config.space.apiKey = apiKey.value;
-  config.space.dataPath = dataPath.value.trim() || "kindle/kindle-highlights.json";
+  config.frontmatter = {
+    bookFolder: bookFolder.value.trim(),
+    dashboardPage: dashboardPage.value.trim(),
+    bookTag: bookTag.value.trim(),
+    authorPrefix: authorPrefix.value.trim(),
+    authorAsLink: authorAsLink.checked,
+  };
   try {
     await invoke("save_config", { config });
   } catch (err) {
@@ -93,27 +121,37 @@ async function persist() {
 async function withBusy<T>(btn: HTMLButtonElement, label: string, fn: () => Promise<T>) {
   if (busy) return undefined as T;
   busy = true;
-  const buttons = [signInBtn, testConnBtn, startSyncBtn];
+  const buttons = [signInBtn, refreshBtn, testConnBtn, startSyncBtn];
+  const labels = new Map(buttons.map((b) => [b, b.textContent]));
   buttons.forEach((b) => (b.disabled = true));
   btn.textContent = label;
   try {
     return await fn();
   } finally {
     busy = false;
-    buttons.forEach((b) => (b.disabled = false));
-    signInBtn.textContent = "Sign in to Amazon";
-    testConnBtn.textContent = "Test connection";
-    startSyncBtn.textContent = "Sync now";
+    for (const b of buttons) {
+      b.disabled = false;
+      b.textContent = labels.get(b) ?? null;
+    }
   }
 }
 
 signInBtn.addEventListener("click", () =>
   withBusy(signInBtn, "Waiting for sign-in…", async () => {
-    setStatus("Amazon window open — sign in there. It hides itself when the library loads.", "busy");
-    const books = await invoke<LibraryBook[]>("sign_in");
-    renderBooks(books);
-    setStatus("Signed in. Library loaded.", "ok");
+    setStatus("Amazon window open — sign in there. The notebook downloads when the library loads.", "busy");
+    const snapshot = await invoke<CacheSnapshot>("sign_in");
+    renderCache(snapshot);
+    setStatus(`Signed in. Downloaded ${snapshot.books.length} books to the local cache.`, "ok");
   }).catch((err) => setStatus(`Sign-in failed: ${err}`, "err"))
+);
+
+refreshBtn.addEventListener("click", () =>
+  withBusy(refreshBtn, "Downloading…", async () => {
+    setStatus("Re-downloading notebook (Amazon window opens briefly)…", "busy");
+    const snapshot = await invoke<CacheSnapshot>("refresh_data");
+    renderCache(snapshot);
+    setStatus(`Downloaded ${snapshot.books.length} books.`, "ok");
+  }).catch((err) => setStatus(`Download failed: ${err}`, "err"))
 );
 
 testConnBtn.addEventListener("click", () =>
@@ -127,10 +165,10 @@ testConnBtn.addEventListener("click", () =>
 startSyncBtn.addEventListener("click", () =>
   withBusy(startSyncBtn, "Syncing…", async () => {
     await persist();
-    setStatus("Scraping Kindle notebook…", "busy");
+    setStatus("Pushing local data to SilverBullet…", "busy");
     const report = await invoke<SyncReport>("start_sync");
     setStatus(
-      `Synced ${report.books} books, ${report.highlights} highlights → ${report.dataPath} (${report.bytes} B)`,
+      `Synced ${report.books} books, ${report.highlights} highlights → ${report.pages} pages`,
       "ok"
     );
     config.ui.lastSyncAt = new Date().toISOString();
@@ -146,7 +184,15 @@ startSyncBtn.addEventListener("click", () =>
   })
 );
 
-for (const input of [baseUrl, apiKey, dataPath]) {
+for (const input of [
+  baseUrl,
+  apiKey,
+  bookFolder,
+  dashboardPage,
+  bookTag,
+  authorPrefix,
+  authorAsLink,
+]) {
   input.addEventListener("change", () => void persist());
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") (input as HTMLInputElement).blur();
@@ -156,11 +202,8 @@ for (const input of [baseUrl, apiKey, dataPath]) {
 const boot = async () => {
   config = await invoke<AppConfig>("load_config");
   renderConfig();
+  // The cache is authoritative launch to launch: the book list renders with
+  // no Amazon contact, so a dead session can never empty the UI.
+  renderCache(await invoke<CacheSnapshot | null>("cache_state"));
 };
-boot().then(() => {
-  // Library list requires a live session; probe cheaply so checkboxes appear
-  // without an explicit sign-in when the profile is already logged in.
-  invoke<LibraryBook[]>("library_books")
-    .then((books) => renderBooks(books))
-    .catch(() => renderBooks([]));
-});
+boot().catch((err) => setStatus(`Boot failed: ${err}`, "err"));

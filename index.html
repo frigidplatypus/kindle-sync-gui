@@ -11,29 +11,50 @@
       <h1>Kindle Sync</h1>
       <section id="preferences">
         <h2>SilverBullet space</h2>
-        <label>Base URL
-          <input id="baseUrl" type="text" placeholder="http://localhost:3002" spellcheck="false" />
+        <label>Space URL
+          <input id="baseUrl" type="text" placeholder="https://host.example/notes" spellcheck="false" />
         </label>
         <label>API key
           <input id="apiKey" type="password" placeholder="server API key" spellcheck="false" />
         </label>
-        <label>Data path
-          <input id="dataPath" type="text" placeholder="kindle/kindle-highlights.json" spellcheck="false" />
-        </label>
-        <p class="hint">Data path must not start with <code>.</code> on SilverBullet 2.12.1+.</p>
+        <fieldset id="frontmatter">
+          <legend>Front matter</legend>
+          <label>Book folder
+            <input id="bookFolder" type="text" placeholder="Kindle" spellcheck="false" />
+          </label>
+          <label>Dashboard page
+            <input id="dashboardPage" type="text" placeholder="Kindle" spellcheck="false" />
+          </label>
+          <label>Book tag
+            <input id="bookTag" type="text" placeholder="kindle/book" spellcheck="false" />
+          </label>
+          <label>Author page prefix
+            <input id="authorPrefix" type="text" placeholder="author/" spellcheck="false" />
+          </label>
+          <label class="check">
+            <input id="authorAsLink" type="checkbox" checked />
+            Author as wiki link
+          </label>
+          <p class="hint">
+            Applies to new pages; existing pages keep their tag. Anchors
+            <code>## &lt;id&gt;</code> are the merge key and never change.
+          </p>
+        </fieldset>
         <fieldset id="books">
           <legend>Book filter (empty = all books)</legend>
           <ul id="bookList"></ul>
-          <p class="hint" id="bookListEmpty">Sign in to load your book list.</p>
+          <p class="hint" id="bookListEmpty">No local data yet — sign in to download.</p>
         </fieldset>
         <div class="row">
           <button id="signIn" type="button">Sign in to Amazon</button>
+          <button id="refresh" type="button">Re-download from Amazon</button>
           <button id="testConn" type="button">Test connection</button>
         </div>
       </section>
       <section id="sync">
-        <button id="startSync" type="button" class="primary">Sync now</button>
+        <button id="startSync" type="button" class="primary">Sync to SilverBullet</button>
         <p id="status">Ready.</p>
+        <p class="hint" id="dataInfo"></p>
         <p class="hint" id="lastSync"></p>
       </section>
     </main>
