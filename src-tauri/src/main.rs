@@ -1,8 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[macro_use]
+mod log;
 mod amazon;
+mod cache;
 mod config;
 mod model;
+mod pages;
 mod sb;
 
 use std::path::PathBuf;
@@ -13,12 +17,14 @@ use tauri::{AppHandle, Manager};
 
 use amazon::Amazon;
 use config::AppConfig;
+use pages::{book_page_name, render_book_page, render_dashboard};
 use sb::SbClient;
 
 /// Resolved app directories, set once at setup.
 struct Dirs {
     config_dir: PathBuf,  // config.json
-    data_dir: PathBuf,    // kindle-highlights.json (local mirror)
+    pages_dir: PathBuf,   // mirror of the pushed pages (app_data_dir/pages)
+    data_dir: PathBuf,    // kindle-cache.json (downloaded highlights)
     local_data: PathBuf,  // amazon-profile/ (the session)
 }
 
@@ -32,8 +38,21 @@ struct AppState {
 struct SyncReport {
     books: usize,
     highlights: usize,
-    data_path: String,
-    bytes: usize,
+    pages: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheSnapshot {
+    fetched_at: String,
+    books: Vec<BookBrief>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BookBrief {
+    asin: String,
+    title: String,
 }
 
 fn profile_dir(state: &AppState) -> PathBuf {
@@ -41,8 +60,8 @@ fn profile_dir(state: &AppState) -> PathBuf {
 }
 
 fn client(state: &AppState) -> SbClient {
-    let cfg = AppConfig::load(&state.dirs.config_dir);
-    SbClient::new(&cfg.space.base_url, &cfg.space.api_key)
+    let cfg = AppConfig::load(&state.dirs.config_dir).space.normalized();
+    SbClient::new(&cfg.base_url, &cfg.api_key)
 }
 
 #[tauri::command]
@@ -52,87 +71,186 @@ fn load_config(state: tauri::State<'_, AppState>) -> AppConfig {
 
 #[tauri::command]
 fn save_config(state: tauri::State<'_, AppState>, config: AppConfig) -> Result<(), String> {
-    // UI-owned status fields update only through sync completion; persist as-is.
-    config.save(&state.dirs.config_dir)
+    // Space URL and frontmatter preferences stored canonicalized; UI-owned
+    // status fields update only through sync completion, rest persists as-is.
+    let mut config = config;
+    config.space = config.space.normalized();
+    config.frontmatter = config.frontmatter.normalized();
+    let result = config.save(&state.dirs.config_dir);
+    if result.is_ok() {
+        debug!("config saved: space={}, folder={}", config.space.base_url, config.frontmatter.book_folder);
+    }
+    result
+}
+
+/// Sign in (visible window) → harvest → local cache. The cache is what
+/// Sync pushes, launch to launch; an expired session can never block a sync.
+/// The window stays visible through the scrape: WebKitGTK defers JS in
+/// hidden windows, so a hidden second navigation never completes.
+#[tauri::command]
+async fn sign_in(app: AppHandle) -> Result<CacheSnapshot, String> {
+    let state = app.state::<AppState>();
+    info!("sign-in: opening Amazon window");
+    let data = Amazon::sign_in(&app, &profile_dir(&state))
+        .await
+        .map_err(|e| {
+            error!("sign-in failed: {e}");
+            e.to_string()
+        })?;
+    cache_data(&state, data)
+}
+
+fn snapshot_of(data: &model::DataFile) -> CacheSnapshot {
+    CacheSnapshot {
+        fetched_at: data.fetched_at.clone(),
+        books: data.books.iter().map(|b| BookBrief { asin: b.asin.clone(), title: b.title.clone() }).collect(),
+    }
+}
+
+fn cache_data(state: &AppState, data: model::DataFile) -> Result<CacheSnapshot, String> {
+    let snapshot = snapshot_of(&data);
+    cache::save(&state.dirs.data_dir, &data).map_err(|e| e.to_string())?;
+    info!("cached {} books ({})", snapshot.books.len(), snapshot.fetched_at);
+    Ok(snapshot)
 }
 
 #[tauri::command]
-async fn sign_in(app: AppHandle) -> Result<Vec<model::Book>, String> {
-    let state = app.state::<AppState>();
-    Amazon::sign_in(&app, &profile_dir(&state))
-        .await
-        .map_err(|e| e.to_string())
+fn cache_state(state: tauri::State<'_, AppState>) -> Option<CacheSnapshot> {
+    let snapshot = cache::load(&state.dirs.data_dir).map(|d| CacheSnapshot {
+        fetched_at: d.fetched_at,
+        books: d.books.iter().map(|b| BookBrief { asin: b.asin.clone(), title: b.title.clone() }).collect(),
+    });
+    match &snapshot {
+        Some(s) => info!("cache_state: serving {} books ({}), no Amazon", s.books.len(), s.fetched_at),
+        None => warn!("cache_state: empty — no download yet"),
+    }
+    snapshot
 }
 
+/// Explicit re-download (visible window, then hidden) → replace the cache.
+/// Never inside Sync, never on a timer.
 #[tauri::command]
-async fn library_books(app: AppHandle) -> Result<Vec<model::Book>, String> {
+async fn refresh_data(app: AppHandle) -> Result<CacheSnapshot, String> {
     let state = app.state::<AppState>();
-    Amazon::library_books(&app, &profile_dir(&state))
+    let _guard = state.sync_lock.lock().await;
+    info!("refresh: scraping notebook");
+    let data = Amazon::scrape_all(&app, &profile_dir(&state))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| {
+            error!("refresh failed: {e}");
+            e.to_string()
+        })?;
+    cache_data(&state, data)
 }
 
 #[tauri::command]
 async fn test_connection(app: AppHandle) -> Result<String, String> {
     let state = app.state::<AppState>();
-    let cfg = AppConfig::load(&state.dirs.config_dir);
+    let folder = AppConfig::load(&state.dirs.config_dir)
+        .frontmatter
+        .normalized()
+        .book_folder;
     client(&state)
-        .probe(&cfg.space.data_path)
+        .probe(&format!("{folder}/probe"))
         .await
         .map_err(|e| e.to_string())
 }
 
-/// Scrape (hidden webview) → atomic local write → ETag-conditional push.
-/// `sync_lock` serializes: one scrape at a time per webview profile.
+/// Push the cached highlights to SilverBullet: render → merge with the live
+/// page → ETag-conditional PUT. `sync_lock` keeps it off a concurrent
+/// download; Amazon is never contacted here.
 #[tauri::command]
 async fn start_sync(app: AppHandle) -> Result<SyncReport, String> {
     let state = app.state::<AppState>();
-    // One scrape at a time per webview profile; tokio guard keeps the
-    // command future Send across awaits.
     let _guard = state.sync_lock.lock().await;
     let cfg = AppConfig::load(&state.dirs.config_dir);
+    let data = cache::load(&state.dirs.data_dir)
+        .ok_or_else(|| "no cached data yet — sign in or refresh first".to_string())?;
+    let total = data.books.len();
+    let data = if cfg.amazon.book_filter.is_empty() {
+        data
+    } else {
+        let mut filtered = data;
+        filtered.books.retain(|b| cfg.amazon.book_filter.contains(&b.asin));
+        if filtered.books.is_empty() {
+            return Err("no cached books match the configured filter".into());
+        }
+        filtered
+    };
+    info!("sync: pushing {} of {} cached books to {}", data.books.len(), total, cfg.space.base_url);
+    debug!("sync: cache fetched_at={}, filter={:?}", data.fetched_at, cfg.amazon.book_filter);
 
-    let data = Amazon::scrape_all(&app, &profile_dir(&state), &cfg.amazon.book_filter)
+    // Render locally (preferences decide folder, tag, author links), merge
+    // against the live page, conditional-PUT per page; the merge re-runs on
+    // fresh text if the PUT hits a 412.
+    let client = client(&state);
+    let fm = cfg.frontmatter.normalized();
+    let mut pages = 0;
+    for book in &data.books {
+        let base = book_page_name(book, None, &fm);
+        let existing = sb::read_page(&client, &base)
+            .await
+            .map_err(|e| e.to_string())?;
+        let name = book_page_name(book, existing.as_deref(), &fm);
+        let final_text = client
+            .sync_page(&name, |current| {
+                render_book_page(book, &data.fetched_at, current, &fm)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        debug!("sync: pushed {name} ({} bytes)", final_text.len());
+        pages += 1;
+    }
+    let dashboard = client
+        .sync_page(&fm.dashboard_page, |current| {
+            render_dashboard(&data, current, &fm)
+        })
         .await
         .map_err(|e| e.to_string())?;
+    mirror(&state.dirs.pages_dir, &fm.dashboard_page, &dashboard).map_err(|e| e.to_string())?;
+    debug!("sync: pushed {} ({} bytes)", fm.dashboard_page, dashboard.len());
+    pages += 1;
 
-    let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
-    write_atomic(&state.dirs.data_dir.join("kindle-highlights.json"), &bytes)
-        .map_err(|e| format!("local write failed: {e}"))?;
-
-    client(&state)
-        .push(&cfg.space.data_path, &bytes)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    Ok(SyncReport {
+    let report = SyncReport {
         books: data.books.len(),
         highlights: data.books.iter().map(|b| b.highlights.len()).sum(),
-        data_path: cfg.space.data_path,
-        bytes: bytes.len(),
-    })
+        pages,
+    };
+    info!(
+        "sync ok: {} books, {} highlights, {} pages",
+        report.books, report.highlights, report.pages
+    );
+    Ok(report)
 }
 
-/// temp file + rename: readers never see a half-written data file.
-fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Off-by-default local mirror of pushed pages; the space is the source of
+/// truth (merges read it back). temp+rename so readers never see half a file.
+fn mirror(pages_dir: &std::path::Path, page: &str, text: &str) -> std::io::Result<()> {
+    let path = pages_dir.join(format!("{page}.md"));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    let tmp = path.with_extension("md.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)
 }
-
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
             let dirs = Dirs {
                 config_dir: app.path().app_config_dir()?,
+                pages_dir: app.path().app_data_dir()?.join("pages"),
                 data_dir: app.path().app_data_dir()?,
                 local_data: app.path().app_local_data_dir()?,
             };
             std::fs::create_dir_all(&dirs.config_dir)?;
-            std::fs::create_dir_all(&dirs.data_dir)?;
+            std::fs::create_dir_all(&dirs.pages_dir)?;
+            info!(
+                "boot: config={} data={} profile={}",
+                dirs.config_dir.display(),
+                dirs.data_dir.display(),
+                AppConfig::profile_dir(&dirs.local_data).display()
+            );
             app.manage(AppState {
                 dirs,
                 sync_lock: Mutex::new(()),
@@ -143,7 +261,8 @@ fn main() {
             load_config,
             save_config,
             sign_in,
-            library_books,
+            cache_state,
+            refresh_data,
             test_connection,
             start_sync
         ])
@@ -154,49 +273,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::DataFile;
 
     #[test]
-    fn datafile_serializes_to_frozen_fixture_shape() {
-        // The pushed bytes are the merge contract; keys and null-vs-empty stay put.
-        let data = DataFile {
-            fetched_at: "2026-01-01T00:00:00Z".into(),
-            source: DataFile::source_notebook(),
-            books: vec![model::Book {
-                asin: "B1".into(),
-                title: "T".into(),
-                author: "A".into(),
-                cover_url: "c".into(),
-                last_annotated: "d".into(),
-                highlights: vec![model::Highlight {
-                    id: "h00000000_l000001".into(),
-                    text: "t".into(),
-                    note: String::new(),
-                    location: None,
-                    page: None,
-                    color: None,
-                }],
-            }],
-        };
-        let json = serde_json::to_value(&data).unwrap();
-        assert_eq!(json["source"], "read.amazon.com/notebook");
-        let h = &json["books"][0]["highlights"][0];
-        assert_eq!(h["location"], serde_json::Value::Null);
-        assert_eq!(h["color"], serde_json::Value::Null);
-        for key in ["fetched_at", "source", "books"] {
-            assert!(json.get(key).is_some(), "{key} missing");
-        }
-        for key in ["asin", "title", "author", "cover_url", "last_annotated", "highlights"] {
-            assert!(json["books"][0].get(key).is_some(), "{key} missing");
-        }
-    }
-
-    #[test]
-    fn write_atomic_round_trips_and_leaves_no_temp() {
-        let dir = std::env::temp_dir().join(format!("kync-wa-{}", std::process::id()));
-        write_atomic(&dir.join("x.json"), b"hello").unwrap();
-        assert_eq!(std::fs::read(dir.join("x.json")).unwrap(), b"hello");
-        assert!(!dir.join("x.json.tmp").exists());
+    fn mirror_round_trips_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("kync-mirror-{}", std::process::id()));
+        mirror(&dir, "Kindle/Book", "page text").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Kindle/Book.md")).unwrap(),
+            "page text"
+        );
+        assert!(!dir.join("Kindle/Book.md.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
