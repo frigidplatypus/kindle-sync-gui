@@ -3,19 +3,24 @@
 ## Context & lineage
 
 Manual-launch desktop app: opens Amazon's Kindle notebook in a real webview,
-scrapes highlights, pushes the data file into a SilverBullet space over its
-HTTP API. Replaces the systemd-timer/headless-fetcher design, whose session
-model was measured and found unusable headless (see "Session ground truth").
+scrapes highlights, renders markdown pages locally, and writes those pages
+straight into a SilverBullet space over its HTTP API. Replaces the
+systemd-timer/headless-fetcher design, whose session model was measured and
+found unusable headless (see "Session ground truth").
 
 Predecessor repo: `github:frigidplatypus/silverbullet-kindle-sync` (Nix flake:
 python fetcher, home-manager/NixOS modules, Space Lua library page). The fetch
-*logic* (selectors, ids, schema) and the Space Lua library page move over
-verbatim as verified assets; the timer/module layer is dropped — the app owns
-config now (preferences pane, not Nix options).
+*logic* (selectors, ids) moves over verbatim as verified assets; the
+timer/module layer is dropped — the app owns config now (preferences pane, not
+Nix options).
 
-Space-side half stays: `library/KindleSync.md` (installed by the user as
-`Library/user/KindleSync.md`) renders the pushed data file into `Kindle/<Book>`
-pages + `Kindle` dashboard via `Kindle: Sync`. The app ships DATA, never pages.
+SUPERSEDED (2026-11-30, user direction): the plan below ships DATA
+(`.kindle/kindle-highlights.json` + space-side `Library/user/KindleSync.md`
+rendering). The shipped app is STANDALONE instead: rendering/merge lives in
+`src-tauri/src/pages.rs` (ported from the predecessor Lua, byte-stable), and
+the app writes `Kindle/<Book>` + `Kindle` pages directly via `/.fs/`. No
+space-side page, command, settings, or JSON. Frozen contracts (ids, anchors,
+frontmatter keys) are unchanged; the Lua page is deleted from this repo.
 
 ## Session ground truth (measured 2026-11-30 — do not re-litigate)
 

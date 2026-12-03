@@ -2,55 +2,65 @@
 
 Manual-launch desktop app: opens Amazon's Kindle notebook in a real WebKitGTK
 webview (you sign in once; the persistent profile keeps the session), scrapes
-highlights from the rendered DOM, and pushes `kindle-highlights.json` into a
-SilverBullet space over its HTTP API. A SilverBullet-side Space Lua page
-(`library/KindleSync.md`) renders the data file into `Kindle/<Book>` pages on
-the user-commanded `Kindle: Sync`.
+highlights from the rendered DOM **once**, and keeps them in a local cache
+(`app_data_dir/kindle-cache.json`) that survives restarts. Sync renders the
+cache into markdown pages and writes them into a SilverBullet space over its
+HTTP API — Sync never touches Amazon, so an expired session cannot block it.
+Standalone: no space-side page, command, or Lua to install — SilverBullet
+just receives markdown.
 
-The Amazon webview is shown **only for login**. The main window is the
-preferences + sync-action pane; scraping afterwards runs in a hidden webview.
+The Amazon webview is shown **only for login**; downloads run in a hidden
+webview (sign-in, or the explicit "Re-download" button). The main window is
+preferences + cache status + sync.
 
 ## Why a webview, not cookies
 
 Amazon's notebook demands auth ≤1 h old and re-auth is captcha/webauthn gated
 outside a real browser engine — a cookie jar + `requests` pipeline rots within
 the hour. The WebKit profile (`app_local_data_dir/amazon-profile`) **is** the
-session; the app scrapes the rendered DOM, never a cookie export.
+session (its cookie jar persists across launches); the app scrapes the
+rendered DOM, never a cookie export.
 
 ## Requirements
 
-- SilverBullet server **≥ 2.11.0** — the app requires ETag conditional writes
-  on `/.fs/` (2.11.0 added `ETag`/`X-Content-Revision`/`If-Match` → 412; older
-  servers ignore preconditions and sync aborts with an upgrade message rather
-  than risk clobbering edits).
-- On SilverBullet **≥ 2.12.1** dot-prefixed paths are refused on `/.fs/`:
-  keep the data path dotless (default `kindle/kindle-highlights.json`).
-  Old spaces using `.kindle/kindle-highlights.json` work only on 2.11.x.
+- SilverBullet server **≥ 2.11.0** (3.x recommended) — the app requires ETag
+  conditional writes on `/.fs/` (2.11.0 added `ETag`/`X-Content-Revision`/
+  `If-Match` → 412; older servers ignore preconditions and sync aborts with an
+  upgrade message rather than risk clobbering edits).
 - A SilverBullet API key (Bearer auth; basic auth 302s).
+
+The space URL + API key are the only external inputs; everything about how
+pages are written — folder, dashboard, `bookTag`, author links — is an
+app-side preference (below). No space-side configuration, ever.
+
+## How sync writes pages
+
+Per page: GET `/.fs/<page>.md` → merge locally → `PUT` with `If-Match`
+(carries `X-SilverBullet-Revision`; SB 3.x rejects its `ETag`).
+Your edits win — an existing `%%<id>%%` block body is never rewritten; new
+highlights append after the last block; highlights removed on Amazon stay in
+your page. The existing `bookTag` and any prose you add before the first
+block are preserved. A read-back hash check fails the sync loudly if the
+bytes that landed differ. Conflicts (412) re-merge up to five times.
+
+A page mirror lands at `app_data_dir/pages/` for inspection; the space is the
+source of truth (merges read it back, so space-side edits are never lost).
 
 ## Migrate from the timer-based predecessor
 
 Predecessor: `silverbullet_kindle_sync` (systemd `kindle-sync-fetch.timer` +
-headless fetcher).
+headless fetcher + `Library/user/KindleSync.md` space page).
 
-1. Disable the old timer before the app pushes the same space — two writers on
-   one data file is the one thing that will lose notes:
+1. Disable the old timer before the app writes the same pages — two writers
+   is the one thing that will lose notes:
    `systemctl --user disable --now kindle-sync-fetch.timer`.
-2. Upgrade the space to SilverBullet ≥ 2.11.0 (see Requirements).
-3. Install `library/KindleSync.md` as
-   `Library/user/KindleSync.md` in the space — it is byte-identical to the
-   predecessor's page, so the merge contract (block anchors
-   `^## (h[0-9a-f]{8}_l\d{6})$`, frontmatter keys, blank-line-between-blocks)
-   is unchanged: existing `Kindle/<Book>` pages and your note edits keep
-   merging exactly as before.
-4. Set `kindle.dataPath` in the Space's settings to the app's data path
-   (default `kindle/kindle-highlights.json`) if the space previously used
-   `.kindle/kindle-highlights.json`.
-5. Sign in once in the app ("Sign in to Amazon" — the window hides itself when
-   the library loads), set the space URL + API key, Sync.
-
-The predecessor repo stays available; its fetcher/timer path remains only for
-spaces the app can't reach (servers < 2.11.0).
+2. Remove `Library/user/KindleSync.md` (and the `Kindle: Sync` commands) from
+   the space — its data file and settings are gone; your `Kindle/<Book>`
+   pages stay and merge seamlessly (same highlight ids, now comment anchors).
+3. If the space still has `.kindle/kindle-highlights.json`, delete it; the
+   app never reads or writes it.
+4. Sign in once in the app ("Sign in to Amazon" — the window hides itself
+   when the library loads), set the space URL + API key, Sync.
 
 ## Frozen contracts (drift eats user notes)
 
@@ -58,15 +68,25 @@ spaces the app can't reach (servers < 2.11.0).
   `position = re.sub(r"\D","",location or page or seq)` → `int(...):06d`,
   empty → `"000000"`. Port byte-exact from the predecessor
   (`fetcher/kindle_fetch_highlights.py::highlight_id`); Rust tests pin it.
-- Block anchor `^## (h[0-9a-f]{8}_l\d{6})$` — merge key, never configurable.
-- Data schema and book-page frontmatter keys (`bookTag`, `asin`, `title`,
-  `author`, `cover`, `last_annotated`, `highlights`, `last_synced`) are the
-  merge contract in `library/KindleSync.md`, which ships verbatim — do not
-  edit its Lua.
-- Data shape: `fixtures/kindle-highlights.sample.json`
+- Block anchor `^%%(h[0-9a-f]{8}_l\d{6})%%$` — merge key, never configurable;
+  locator heading `### (Page|Location) <n>` follows it when Amazon provides
+  numbers (page when distinct from location, location labeled honestly
+  otherwise). `## h…` heading anchors no longer split blocks.
+- Page frontmatter keys (`bookTag`, `asin`, `title`, `author`, `cover`,
+  `last_annotated`, `highlights`, `last_synced`) and page path
+  `Kindle/<sanitize(title)>` are rendered by `src-tauri/src/pages.rs`; its
+  tests pin byte-stable re-render.
+- Page head: `# <title>`, `![cover](<cover_url>)` (when present), `## <author>`
+  (when present), each separated by a blank line. Strip-on-merge removes only
+  the exact head lines we render; anything you add survives.
+- Highlight blocks: `%%<id>%%` anchor, optional `### Page N|Location N` locator,
+  `> text`, optional note. Tag a block with a standalone `#tag` paragraph under it
+  — SilverBullet indexes paragraphs with tags, so `#tag` is queryable in any
+  page via a Live Query; your tag lines are free text and survive every sync.
+- Internal scrape shape: `fixtures/kindle-highlights.sample.json`
   (`fetched_at`, `source:"read.amazon.com/notebook"`,
   `books[].{asin,title,author,cover_url,last_annotated,highlights[].{id,text,note,location,page,color}}`,
-  nulls stay null).
+  nulls stay null) — no longer serialized into the space.
 
 Scrape selectors mirror the predecessor `SELECTORS` block one-to-one (Rust
 consts in `src-tauri/src/amazon.rs`); Amazon DOM drift fails loud (error
@@ -74,19 +94,40 @@ toast + nonzero result), never silently truncates.
 
 ## Config
 
-App-owned JSON at `app_config_dir/config.json` (GUI-editable; saved on blur /
-Enter, loaded at start; never the tauri store):
+App-owned JSON at `app_config_dir/config.json`, edited in the preferences
+pane (saved on blur/Enter, loaded at launch — space URL + API key included,
+you never retype them). Wire format is camelCase; saved values are
+canonicalized (URL scheme defaulted `localhost*` → `http` else `https`,
+path prefix kept, slashes trimmed; older snake_case files still load):
 
 ```json
 {
-  "space": { "baseUrl": "http://localhost:3002", "apiKey": "…", "dataPath": "kindle/kindle-highlights.json" },
+  "space": { "baseUrl": "https://notes.example.com/notes", "apiKey": "…" },
   "amazon": { "bookFilter": [] },
+  "frontmatter": {
+    "bookFolder": "Kindle",
+    "dashboardPage": "Kindle",
+    "bookTag": "kindle/book",
+    "authorPrefix": "author/",
+    "authorAsLink": true
+  },
   "ui": { "lastSyncAt": null, "lastSyncStatus": null }
 }
 ```
 
-`bookFilter: []` = all books; non-empty = only listed asins. The profile dir
-(`app_local_data_dir/amazon-profile`) is the session and is not configurable.
+`bookFilter: []` = all books; non-empty = only listed asins. `bookTag`/
+`authorPrefix`/`authorAsLink` apply to newly created pages — existing pages
+keep their own tag. The profile dir (`app_local_data_dir/amazon-profile`) is
+the session and is not configurable.
+
+## Debugging (CLI launches)
+
+stderr, standard levels, gated by `KYNC_LOG=error|warn|info|debug` (default
+`info`; the GUI bundle has no console, so this is for `cargo tauri dev` /
+binary launches): `info` = boot dirs, cache state, download/push counts;
+`warn` = session expiry, 412 re-merges, corrupt cache; `error` = hard sync/
+launch failure; `debug` = ready-probe URLs, per-book scrape, per-page pushes.
+Example: `KYNC_LOG=debug nix develop -c cargo tauri dev`.
 
 ## Build
 
@@ -103,11 +144,11 @@ Under NixOS/Wayland, WebKitGTK may need a blank-window workaround:
 
 1. `nix flake check && nix build` → binary launches.
 2. `cd src-tauri && cargo test` — `highlight_id` byte-equal to the predecessor
-   algorithm; id stability on fixture inputs.
+   algorithm; `pages` merge byte-stable across re-renders.
 3. Launch app → sign in once → quit → relaunch → "Sign in" lands on the
    library without a login form (profile persistence). Sync →
-   `app_data_dir/kindle-highlights.json`: `jq '.books|length'` > 0, ids
-   `^h[0-9a-f]{8}_l[0-9]{6}$`; run again → diff empty (byte-stable ids).
-4. Space renders: install the library page, `Kindle: Sync` → `Kindle/<Book>`
-   pages; edit a quote → re-push + `Kindle: Sync` → quote byte-stable,
-   `last_synced` advanced, anchors unchanged.
+   `app_data_dir/pages/Kindle/*.md` exist with `^## h[0-9a-f]{8}_[lL]`
+   anchors; run again → pages byte-stable except `last_synced`.
+4. Space side: `Kindle/<Book>` pages are plain markdown — edit a quote,
+   re-sync → your quote byte-stable, `last_synced` advanced, no duplicated
+   `# <title>`.
