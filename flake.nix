@@ -83,8 +83,8 @@
           # Vanilla TS/Vite frontend lands where tauri.conf.json
           # (frontendDist = "../dist") looks for it, relative to src-tauri/.
           preBuild = ''
-            mkdir -p dist
-            cp -r ${frontend pkgs}/* dist/
+            mkdir -p $src/dist
+            cp -r ${frontend pkgs}/* $src/dist/
           '';
 
           postInstall = ''
