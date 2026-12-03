@@ -1,16 +1,21 @@
-//! Hidden WebKitGTK webview: login happens visible, scraping happens hidden.
+//! WebKitGTK webview: login happens visible, harvesting happens same-origin.
 //! The webview profile (`data_directory`) IS the session — Amazon notebook
 //! demands auth ≤1 h old and re-auth is captcha/webauthn gated, so there is
-//! no cookie-jar path. All DOM reads go through `eval_with_callback` running
-//! one self-catching JS function; exceptions must be caught inside the JS
-//! because `eval_with_callback` swallows them.
+//! no cookie-jar path. After the window lands on `read.amazon.com/notebook`,
+//! every read is a same-origin sync XHR issued *inside* the page (the live
+//! site's own endpoints): no navigation, so no ready-state races and no
+//! redirect-killed JS contexts. `eval_with_callback` swallows page
+//! exceptions, so every payload script self-catches.
+//!
+//! Selectors mirror the live-DOM extractor (predecessor `SELECTORS` + the
+//! working bookmarklet's fallbacks): drift fails loud, never truncates.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tauri::{Manager, AppHandle, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, Url, WebviewWindowBuilder};
 use tokio::sync::oneshot;
 
 use crate::model::{highlight_id, Book, DataFile, Highlight};
@@ -18,26 +23,28 @@ use crate::model::{highlight_id, Book, DataFile, Highlight};
 pub const WINDOW_LABEL: &str = "amazon";
 pub const NOTEBOOK_URL: &str = "https://read.amazon.com/notebook";
 
-/// Mirrors predecessor `fetcher/kindle_fetch_highlights.py` SELECTORS (31-52).
-/// Single place to update on Amazon DOM drift; drift fails loud, never truncates.
+/// Single place to update on Amazon DOM drift. Fallback selectors carry the
+/// live page's current structure (library container + rows), not just the
+/// historical `kp-notebook-*` classes.
 mod sel {
     pub const LIBRARY_BOOK: &str = ".kp-notebook-library-each-book";
+    pub const LIBRARY_CONTAINER: &str = "#kp-notebook-library";
+    pub const LIBRARY_SCROLLER: &str = "#library-section .a-scroller, #library .a-scroller";
+    pub const LIBRARY_NEXT: &str = ".kp-notebook-library-next-page-start";
     pub const BOOK_TITLE: &str = "h2.kp-notebook-searchable";
     pub const BOOK_AUTHOR: &str = "p.kp-notebook-searchable";
     pub const BOOK_COVER: &str = ".kp-notebook-cover-image";
     pub const ANNOTATED_DATE: &str = "input[id^='kp-notebook-annotated-date']";
+    pub const ANNOTATIONS_HOST: &str = "#kp-notebook-annotations";
+    pub const ANNOTATION_ROW: &str = ".a-row.a-spacing-base";
     pub const CONTENT_LIMIT_STATE: &str = ".kp-notebook-content-limit-state";
     pub const NEXT_PAGE_TOKEN: &str = ".kp-notebook-annotations-next-page-start";
-    pub const HIGHLIGHT_ROW: &str = ".a-row.a-spacing-base";
     pub const HIGHLIGHT_TEXT: &str = "#highlight";
     pub const NOTE: &str = "#note";
-    pub const LOCATION: &str = "#kp-annotation-location";
-    pub const NOTE_HEADER: &str = "#annotationNoteHeader";
+    pub const LOCATION: &str = "input[id^='kp-annotation-location']";
+    pub const NOTE_HEADER: &str = "#annotationHighlightHeader, #annotationNoteHeader";
     pub const HIGHLIGHT_COLOR: &str = ".kp-notebook-highlight";
 }
-
-/// Ready selectors: library grid OR highlight rows (book page).
-const READY_PROBE: &str = ".kp-notebook-library-each-book, .kp-notebook-highlight-row";
 
 const EVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -45,7 +52,11 @@ const NAV_THROTTLE: Duration = Duration::from_millis(500);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 pub enum ScrapeError {
     Auth,
     Drift(String),
@@ -63,25 +74,16 @@ impl std::fmt::Display for ScrapeError {
 }
 
 // ---------------------------------------------------------------------------
-// JS payload shapes (returned via eval_with_callback as JSON strings)
+// Payload shapes (returned by self-catching page scripts as JSON)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
-struct ReadyResult {
+struct DiscoverResult {
     ok: bool,
     #[serde(default)]
     err: String,
-    #[serde(default)]
-    ready: bool,
     #[serde(default)]
     url: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct LibraryResult {
-    ok: bool,
-    #[serde(default)]
-    err: String,
     #[serde(default)]
     books: Vec<JsBook>,
 }
@@ -106,13 +108,9 @@ struct RowsResult {
     #[serde(default)]
     err: String,
     #[serde(default)]
-    rows: Vec<JsRow>,
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
-    token: String,
-    #[serde(default)]
     url: String,
+    #[serde(default)]
+    rows: Vec<JsRow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,40 +125,96 @@ struct JsRow {
     page: String,
     #[serde(default)]
     color: String,
-    seq: usize,
+    #[serde(default)]
+    seq: u32,
 }
 
-/// The library-page extractor. Selectors are compiled in from `sel` consts.
-/// Must self-catch: `eval_with_callback` swallows page exceptions.
-pub fn library_script() -> String {
+// ---------------------------------------------------------------------------
+// Page scripts. All sync (XMLHttpRequest, no Promises — eval results must be
+// plain values). All self-catch to {ok:false, err}.
+// ---------------------------------------------------------------------------
+
+/// Shared helpers injected into both harvest scripts.
+const HELPERS: &str = r#"
+  var txt = function(el) { return el && el.textContent ? el.textContent.replace(/\s+/g,' ').trim() : ''; };
+  var val = function(el) { return el && ((el.value || el.getAttribute('value') || '')).trim ? ((el.value || el.getAttribute('value') || '').trim()) : ''; };
+  var parse = function(html) { var d = document.implementation.createHTMLDocument(''); d.documentElement.innerHTML = html; return d; };
+  var get = function(url) { var x = new XMLHttpRequest(); x.open('GET', url, false); x.send(); return { status: x.status, html: x.responseText }; };
+"#;
+
+/// The library page: nudge the lazy-load scroller, read cards (historical
+/// class first, live-container fallback), follow library pagination with
+/// same-origin XHR. Empty `books` = still hydrating, caller re-polls.
+pub fn discover_script() -> String {
     static JS: LazyLock<String> = LazyLock::new(|| {
         format!(
             r#"(function(){{
   try {{
-    var txt = function(el) {{ return el && el.textContent ? el.textContent.replace(/\s+/g,' ').trim() : ''; }};
-    var books = [];
-    var els = document.querySelectorAll({LIBRARY_BOOK:?});
-    for (var i = 0; i < els.length; i++) {{
-      var el = els[i];
-      var t = el.querySelector({BOOK_TITLE:?});
-      if (!t) continue;
-      var a = el.querySelector({BOOK_AUTHOR:?});
-      var c = el.querySelector({BOOK_COVER:?});
-      var d = el.querySelector({ANNOTATED_DATE:?});
-      books.push({{
-        asin: el.getAttribute('id') || '',
-        title: txt(t),
-        author: (a ? txt(a) : '').replace(/^.*?:\s*/, ''),
-        cover_url: (c && c.getAttribute('src') ? c.getAttribute('src') : '').replace(/\._S[XY]\d+_/g, '._SX1024_'),
-        last_annotated: d && d.value ? d.value : ''
-      }});
+    {HELPERS}
+    var cards = function(root) {{
+      var els = root.querySelectorAll({LIBRARY_BOOK:?});
+      if (!els.length) {{
+        var lib = root.querySelector({LIBRARY_CONTAINER:?});
+        els = lib ? lib.children : [];
+      }}
+      var out = [];
+      for (var i = 0; i < els.length; i++) {{
+        var el = els[i];
+        if (el.tagName !== 'DIV' && !el.querySelector) continue;
+        var t = el.querySelector({BOOK_TITLE:?}) || el.querySelector('h2');
+        if (!t) continue;
+        var a = el.querySelector({BOOK_AUTHOR:?}) || el.querySelector('p');
+        var c = el.querySelector({BOOK_COVER:?}) || el.querySelector('img');
+        var d = el.querySelector({ANNOTATED_DATE:?});
+        out.push({{
+          asin: el.getAttribute('id') || '',
+          title: txt(t),
+          author: (a ? txt(a) : '').replace(/^.*?:\s*/, ''),
+          cover_url: (c && c.getAttribute('src')) ? c.getAttribute('src').replace(/\._S[XY]\d+_/g, '._SX1024_') : '',
+          last_annotated: val(d)
+        }});
+      }}
+      return out;
+    }};
+    var tokenOf = function(root) {{
+      var n = root.querySelector({LIBRARY_NEXT:?});
+      return n ? ((n.value || n.getAttribute('value') || '').trim()) : '';
+    }};
+    var scroller = document.querySelector({LIBRARY_SCROLLER:?});
+    if (scroller) {{
+      scroller.scrollTop = scroller.scrollHeight;
+      scroller.dispatchEvent(new Event('scroll', {{ bubbles: true }}));
     }}
-    return {{ ok: true, url: location.href, ready: els.length > 0, books: books }};
+    var seen = {{}}, books = [];
+    var push = function(list) {{
+      for (var i = 0; i < list.length; i++) {{
+        var b = list[i];
+        var key = b.asin || b.title + '|' + b.author;
+        if (!seen[key]) {{ seen[key] = 1; books.push(b); }}
+      }}
+    }};
+    push(cards(document));
+    var token = tokenOf(document), guard = 0;
+    while (token && guard++ < 100) {{
+      var r = get('{NOTEBOOK}?library=list&token=' + encodeURIComponent(token));
+      if (r.status !== 200) return {{ ok: false, err: 'library page fetch ' + r.status, url: location.href, books: [] }};
+      var page = parse(r.html);
+      push(cards(page));
+      var next = tokenOf(page);
+      if (next === token) break;
+      token = next;
+    }}
+    return {{ ok: true, url: location.href, books: books, err: '' }};
   }} catch (e) {{
-    return {{ ok: false, err: String(e), url: location.href, ready: false, books: [] }};
+    return {{ ok: false, err: String(e), url: location.href, books: [] }};
   }}
 }})()"#,
+            HELPERS = HELPERS,
+            NOTEBOOK = NOTEBOOK_URL,
             LIBRARY_BOOK = sel::LIBRARY_BOOK,
+            LIBRARY_CONTAINER = sel::LIBRARY_CONTAINER,
+            LIBRARY_SCROLLER = sel::LIBRARY_SCROLLER,
+            LIBRARY_NEXT = sel::LIBRARY_NEXT,
             BOOK_TITLE = sel::BOOK_TITLE,
             BOOK_AUTHOR = sel::BOOK_AUTHOR,
             BOOK_COVER = sel::BOOK_COVER,
@@ -170,71 +224,86 @@ pub fn library_script() -> String {
     JS.clone()
 }
 
-/// Highlight-rows extractor for one book page. Raw fields only; ids are
-/// computed in Rust (`highlight_id` is the tested merge contract).
-pub fn highlights_script() -> String {
-    static JS: LazyLock<String> = LazyLock::new(|| {
-        format!(
-            r#"(function(){{
+/// All highlights of one book, following pagination with same-origin XHR.
+/// Pagination exhaustion is the only stop; a failed page is a loud error.
+pub fn fetch_book_script(asin: &str) -> String {
+    format!(
+        r#"(function(){{
   try {{
-    var txt = function(el) {{ return el && el.textContent ? el.textContent.replace(/\s+/g,' ').trim() : ''; }};
+    {HELPERS}
     var noteText = function(el) {{
       if (!el) return '';
       var h = el.innerHTML.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]*>/g, '');
       return h.split('\n').map(function(l) {{ return l.trim(); }}).filter(Boolean).join('\n').trim();
     }};
-    var rows = [], kept = 0;
-    var els = document.querySelectorAll({HIGHLIGHT_ROW:?});
-    for (var i = 0; i < els.length; i++) {{
-      var row = els[i];
-      var text = txt(row.querySelector({HIGHLIGHT_TEXT:?}));
-      var note = noteText(row.querySelector({NOTE:?}));
-      if (!text && !note) continue;
-      var loc = row.querySelector({LOCATION:?});
-      var header = txt(row.querySelector({NOTE_HEADER:?}));
-      var nums = header.match(/\d+/g) || [];
-      var colorEl = row.querySelector({HIGHLIGHT_COLOR:?});
-      var cls = colorEl ? (colorEl.className || '') : '';
-      var cm = String(cls).match(/kp-notebook-highlight-(\w+)/);
-      rows.push({{ text: text, note: note, location: loc && loc.value ? loc.value : '', page: nums.length ? nums[nums.length-1] : '', color: cm ? cm[1] : '', seq: kept }});
-      kept++;
+    var asin = {ASIN:?};
+    var rows = [], token = '', cls = '', kept = 0, guard = 0;
+    while (guard++ < 200) {{
+      var url = '{NOTEBOOK}?asin=' + encodeURIComponent(asin) +
+        '&contentLimitState=' + encodeURIComponent(cls) + '&token=' + encodeURIComponent(token);
+      var r = get(url);
+      if (r.status !== 200) return {{ ok: false, err: 'book fetch ' + r.status + ' for ' + asin, url: location.href, rows: [] }};
+      var doc = parse(r.html);
+      var host = doc.querySelector({ANNOTATIONS_HOST:?});
+      var els = host ? host.children : [];
+      for (var i = 0; i < els.length; i++) {{
+        var row = els[i];
+        if (!row.classList || !row.classList.contains('a-spacing-base')) continue;
+        var text = txt(row.querySelector({HIGHLIGHT_TEXT:?}));
+        var note = noteText(row.querySelector({NOTE:?}));
+        if (!text && !note) continue;
+        var loc = row.querySelector({LOCATION:?});
+        var header = txt(row.querySelector({NOTE_HEADER:?}));
+        var nums = header.match(/\d+/g) || [];
+        var colorEl = row.querySelector({HIGHLIGHT_COLOR:?});
+        var cm = String(colorEl ? (colorEl.className || '') : '').match(/kp-notebook-highlight-(\w+)/);
+        rows.push({{ text: text, note: note, location: val(loc), page: nums.length ? nums[nums.length - 1] : '', color: cm ? cm[1] : '', seq: kept }});
+        kept++;
+      }}
+      var tk = doc.querySelector({NEXT_PAGE_TOKEN:?});
+      var st = doc.querySelector({CONTENT_LIMIT_STATE:?});
+      var next = tk ? ((tk.value || tk.getAttribute('value') || '').trim()) : '';
+      cls = st ? ((st.value || st.getAttribute('value') || '').trim()) : cls;
+      if (!next || next === token) break;
+      token = next;
     }}
-    var st = document.querySelector({CONTENT_LIMIT_STATE:?});
-    var tk = document.querySelector({NEXT_PAGE_TOKEN:?});
-    return {{
-      ok: true, url: location.href, rows: rows,
-      state: st && st.value ? st.value : '',
-      token: tk && tk.value ? tk.value : ''
-    }};
+    return {{ ok: true, url: location.href, rows: rows, err: '' }};
   }} catch (e) {{
-    return {{ ok: false, err: String(e), url: location.href, rows: [], state: '', token: '' }};
+    return {{ ok: false, err: String(e), url: location.href, rows: [] }};
   }}
 }})()"#,
-            HIGHLIGHT_ROW = sel::HIGHLIGHT_ROW,
-            HIGHLIGHT_TEXT = sel::HIGHLIGHT_TEXT,
-            NOTE = sel::NOTE,
-            LOCATION = sel::LOCATION,
-            NOTE_HEADER = sel::NOTE_HEADER,
-            HIGHLIGHT_COLOR = sel::HIGHLIGHT_COLOR,
-            CONTENT_LIMIT_STATE = sel::CONTENT_LIMIT_STATE,
-            NEXT_PAGE_TOKEN = sel::NEXT_PAGE_TOKEN,
-        )
-    });
-    JS.clone()
+        HELPERS = HELPERS,
+        NOTEBOOK = NOTEBOOK_URL,
+        ASIN = asin,
+        ANNOTATIONS_HOST = sel::ANNOTATIONS_HOST,
+        NEXT_PAGE_TOKEN = sel::NEXT_PAGE_TOKEN,
+        CONTENT_LIMIT_STATE = sel::CONTENT_LIMIT_STATE,
+        HIGHLIGHT_TEXT = sel::HIGHLIGHT_TEXT,
+        NOTE = sel::NOTE,
+        LOCATION = sel::LOCATION,
+        NOTE_HEADER = sel::NOTE_HEADER,
+        HIGHLIGHT_COLOR = sel::HIGHLIGHT_COLOR,
+    )
 }
 
-fn ready_script() -> String {
-    format!(
-        r#"(function(){{
-  try {{
-    return {{ ok: true, url: location.href, ready: document.querySelectorAll({READY:?}).length > 0 }};
-  }} catch (e) {{
-    return {{ ok: false, err: String(e), url: location.href, ready: false }};
-  }}
-}})()"#,
-        READY = READY_PROBE
-    )
-    .into()
+/// Page census for drift errors: URL, title, and the notebook class names
+/// actually present, so drift is identifiable from the log alone.
+fn page_report_script() -> String {
+    r#"(function(){ try {
+  var census={};
+  var els=document.querySelectorAll('[class*=kp-notebook],[class*=annotation]');
+  for(var i=0;i<els.length&&i<400;i++){
+    var cs=els[i].className;
+    if(typeof cs!=='string')continue;
+    cs.split(/\s+/).forEach(function(c){
+      if(c.indexOf('kp-notebook')===0||c.indexOf('annotation')>=0)
+        census[c]=(census[c]||0)+1;});
+  }
+  var lib=document.querySelectorAll('#kp-notebook-library > div').length;
+  return {ok:true,url:location.href.slice(0,160),title:(document.title||'').slice(0,80),
+          ready:document.readyState,libraryCards:lib,census:census};
+}catch(e){return {ok: false,url:location.href.slice(0,160),err:String(e)}}})()"#
+        .to_string()
 }
 
 fn signed_out(url: &str) -> bool {
@@ -248,14 +317,14 @@ fn signed_out(url: &str) -> bool {
 pub struct Amazon;
 
 impl Amazon {
-    /// Create (or fetch) the hidden amazon webview with the persistent profile.
+    /// Create (or fetch) the amazon webview with the persistent profile.
     pub fn window(app: &AppHandle, profile_dir: &std::path::Path) -> Result<tauri::WebviewWindow, ScrapeError> {
         if let Some(w) = app.get_webview_window(WINDOW_LABEL) {
             return Ok(w);
         }
         std::fs::create_dir_all(profile_dir).map_err(|e| ScrapeError::Driver(e.to_string()))?;
         let start: Url = NOTEBOOK_URL.parse().expect("static url");
-        WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(start))
+        WebviewWindowBuilder::new(app, WINDOW_LABEL, tauri::WebviewUrl::External(start))
             .title("Amazon Kindle")
             .visible(false)
             .data_directory(profile_dir.to_path_buf())
@@ -285,95 +354,50 @@ impl Amazon {
         serde_json::from_str(&raw).map_err(|e| ScrapeError::Driver(format!("bad eval payload {e}: {raw}")))
     }
 
-    /// Navigate, then poll the ready selector every `POLL_INTERVAL` until it
-    /// resolves or `deadline` elapses. Login is human-paced → long deadline.
-    async fn navigate_and_wait(
-        win: &tauri::WebviewWindow,
-        url: Url,
-        deadline: Duration,
-    ) -> Result<(), ScrapeError> {
-        win.navigate(url).map_err(|e| ScrapeError::Driver(e.to_string()))?;
-        let started = std::time::Instant::now();
-        loop {
-            tokio::time::sleep(POLL_INTERVAL).await;
-            let r: ReadyResult = Self::eval_json(win, &ready_script()).await?;
-            if !r.ok {
-                return Err(ScrapeError::Drift(format!("ready probe error: {}", r.err)));
-            }
-            if signed_out(&r.url) {
-                return Err(ScrapeError::Auth);
-            }
-            if r.ready {
-                return Ok(());
-            }
-            if started.elapsed() > deadline {
-                return Err(ScrapeError::Drift("page never reached ready state (DOM drift or timeout)".into()));
-            }
-        }
-    }
-
-    /// Login: show the webview, wait for the human, verify library, hide.
-    /// Returns the book list (also used as the sign-in success proof).
-    pub async fn sign_in(app: &AppHandle, profile_dir: &std::path::Path) -> Result<Vec<Book>, ScrapeError> {
+    /// Load the notebook document (blank hop: reused windows skip same-URL
+    /// reloads), then harvest by same-origin XHR. Window must be visible —
+    /// WebKitGTK defers JS in hidden windows.
+    pub async fn sign_in(app: &AppHandle, profile_dir: &std::path::Path) -> Result<DataFile, ScrapeError> {
         let win = Self::window(app, profile_dir)?;
-        let start: Url = NOTEBOOK_URL.parse().expect("static url");
-        // Fresh notebook load: if the profile session is alive this lands on
-        // the library directly; otherwise the human signs in.
-        win.navigate(start).map_err(|e| ScrapeError::Driver(e.to_string()))?;
         win.show().map_err(|e| ScrapeError::Driver(e.to_string()))?;
         win.set_focus().map_err(|e| ScrapeError::Driver(e.to_string()))?;
-
-        let books = match Self::wait_library(&win, LOGIN_TIMEOUT).await {
-            Ok(books) => books,
-            Err(err) => {
-                win.hide().map_err(|e| ScrapeError::Driver(e.to_string()))?;
-                return Err(err);
-            }
-        };
-        win.hide().map_err(|e| ScrapeError::Driver(e.to_string()))?;
-        Ok(books)
+        Self::load_notebook(&win).await?;
+        let result = Self::harvest(&win).await;
+        let _ = win.hide();
+        result
     }
 
-    /// Library already loaded (profile session alive) → read books without
-    /// showing the window.
-    pub async fn library_books(app: &AppHandle, profile_dir: &std::path::Path) -> Result<Vec<Book>, ScrapeError> {
+    /// Explicit re-download: same as sign_in but the session must already be
+    /// alive (login-wait deadline collapses to one page load).
+    pub async fn scrape_all(
+        app: &AppHandle,
+        profile_dir: &std::path::Path,
+    ) -> Result<DataFile, ScrapeError> {
         let win = Self::window(app, profile_dir)?;
-        let r: ReadyResult = Self::eval_json(&win, &ready_script()).await?;
-        if signed_out(&r.url) {
-            return Err(ScrapeError::Auth);
-        }
-        if !r.ready {
-            // Only scrape once a ready document is up; never mid-navigation.
-            let current = win.url().map_err(|e| ScrapeError::Driver(e.to_string()))?;
-            Self::navigate_and_wait(&win, current, PAGE_TIMEOUT).await?;
-        }
-        Self::scrape_library(&win).await
+        win.show().map_err(|e| ScrapeError::Driver(e.to_string()))?;
+        Self::load_notebook(&win).await?;
+        let result = Self::harvest(&win).await;
+        let _ = win.hide();
+        result
     }
 
-    async fn wait_library(win: &tauri::WebviewWindow, deadline: Duration) -> Result<Vec<Book>, ScrapeError> {
-        let started = std::time::Instant::now();
-        loop {
-            tokio::time::sleep(POLL_INTERVAL).await;
-            let r: ReadyResult = Self::eval_json(win, &ready_script()).await?;
-            if r.ok && r.ready {
-                return Self::scrape_library(win).await;
-            }
-            if started.elapsed() > deadline {
-                return Err(ScrapeError::Auth); // human never finished sign-in
-            }
-        }
+    /// Get the window onto a fresh notebook document. The blank hop forces
+    /// real document replacement (WebKit skips same-URL reloads).
+    async fn load_notebook(win: &tauri::WebviewWindow) -> Result<(), ScrapeError> {
+        let blank: Url = "about:blank".parse().expect("static url");
+        win.navigate(blank).map_err(|e| ScrapeError::Driver(e.to_string()))?;
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let start: Url = NOTEBOOK_URL.parse().expect("static url");
+        win.navigate(start).map_err(|e| ScrapeError::Driver(e.to_string()))?;
+        Ok(())
     }
 
-    async fn scrape_library(win: &tauri::WebviewWindow) -> Result<Vec<Book>, ScrapeError> {
-        let result: LibraryResult = Self::eval_json(win, &library_script()).await?;
-        if !result.ok {
-            return Err(ScrapeError::Drift(format!("library extract error: {}", result.err)));
-        }
-        if result.books.is_empty() {
-            return Err(ScrapeError::Drift("no books in library (DOM drift?)".into()));
-        }
-        Ok(result
-            .books
+    /// Library + per-book highlights. Discovery polls while the freshly
+    /// loaded document hydrates (the scroller nudge re-fires each poll);
+    /// once cards exist, every book is fetched same-origin.
+    async fn harvest(win: &tauri::WebviewWindow) -> Result<DataFile, ScrapeError> {
+        let books = Self::discover(win).await?;
+        let mut books: Vec<Book> = books
             .into_iter()
             .map(|b| Book {
                 asin: b.asin,
@@ -383,89 +407,110 @@ impl Amazon {
                 last_annotated: b.last_annotated,
                 highlights: vec![],
             })
-            .collect())
-    }
-
-    fn book_url(asin: &str, state: &str, token: &str) -> Url {
-        format!(
-            "{NOTEBOOK_URL}?asin={}&contentLimitState={}&token={}",
-            urlencoding(asin),
-            urlencoding(state),
-            urlencoding(token)
-        )
-        .parse()
-        .expect("assembled url")
-    }
-
-    /// All highlights of one book, following pagination. Stops only when the
-    /// next-page token is empty — truncation here is a loud failure.
-    async fn scrape_book(win: &tauri::WebviewWindow, asin: &str) -> Result<Vec<Highlight>, ScrapeError> {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut out: Vec<Highlight> = Vec::new();
-        let (mut state, mut token) = (String::new(), String::new());
-        loop {
-            Self::navigate_and_wait(win, Self::book_url(asin, &state, &token), PAGE_TIMEOUT).await?;
-            let page: RowsResult = Self::eval_json(win, &highlights_script()).await?;
-            if !page.ok {
-                return Err(ScrapeError::Drift(format!("row extract error: {}", page.err)));
-            }
-            if signed_out(&page.url) {
-                return Err(ScrapeError::Auth);
-            }
-            for row in page.rows {
-                let position = if !row.location.is_empty() {
-                    row.location.clone()
-                } else if !row.page.is_empty() {
-                    row.page.clone()
-                } else {
-                    format!("{:06}", row.seq + 1)
-                };
-                let id = highlight_id(&row.text, &position);
-                if !seen.insert(id.clone()) {
-                    continue;
-                }
-                out.push(Highlight {
-                    id,
-                    text: row.text,
-                    note: row.note,
-                    location: opt(row.location),
-                    page: opt(row.page),
-                    color: opt(row.color),
-                });
-            }
-            if page.token.is_empty() {
-                break;
-            }
-            (state, token) = (page.state, page.token);
-            tokio::time::sleep(NAV_THROTTLE).await;
-        }
-        Ok(out)
-    }
-
-    /// Full sync scrape: library → per-book highlights, hidden the whole time.
-    pub async fn scrape_all(
-        app: &AppHandle,
-        profile_dir: &std::path::Path,
-        book_filter: &[String],
-    ) -> Result<DataFile, ScrapeError> {
-        let win = Self::window(app, profile_dir)?;
-        let mut books = Self::library_books(app, profile_dir).await?;
-        if !book_filter.is_empty() {
-            books.retain(|b| book_filter.contains(&b.asin));
-            if books.is_empty() {
-                return Err(ScrapeError::Drift("no books match the configured filter".into()));
-            }
-        }
-        let _ = &win; // window kept alive for the duration of scraping
+            .collect();
         for book in &mut books {
             tokio::time::sleep(NAV_THROTTLE).await;
-            book.highlights = Self::scrape_book(&win, &book.asin).await?;
+            book.highlights = Self::fetch_book(win, &book.asin).await?;
         }
-        Ok(DataFile {
+        let data = DataFile {
             fetched_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             source: DataFile::source_notebook(),
             books,
-        })
+        };
+        info!(
+            "harvest: {} books, {} highlights",
+            data.books.len(),
+            data.books.iter().map(|b| b.highlights.len()).sum::<usize>()
+        );
+        Ok(data)
+    }
+
+    /// Poll discovery until the library has cards. An expired session
+    /// surfaces as a signin URL; a loaded-but-cardless page past the
+    /// deadline is drift, reported with a page census.
+    async fn discover(win: &tauri::WebviewWindow) -> Result<Vec<JsBook>, ScrapeError> {
+        let started = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            // Page still loading kills the eval; the deadline bounds the wait.
+            let r = match Self::eval_json::<DiscoverResult>(win, &discover_script()).await {
+                Ok(r) => r,
+                Err(ScrapeError::Driver(_)) => {
+                    if started.elapsed() > LOGIN_TIMEOUT {
+                        return Err(ScrapeError::Auth); // human never finished
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if signed_out(&r.url) {
+                return Err(ScrapeError::Auth);
+            }
+            if !r.ok {
+                return Err(ScrapeError::Drift(format!(
+                    "library extract error: {} | {}",
+                    r.err,
+                    Self::report(win).await
+                )));
+            }
+            if !r.books.is_empty() {
+                debug!("library: {} books", r.books.len());
+                return Ok(r.books);
+            }
+            if started.elapsed() > LOGIN_TIMEOUT {
+                return Err(ScrapeError::Drift(format!(
+                    "library never hydrated: {}",
+                    Self::report(win).await
+                )));
+            }
+        }
+    }
+
+    /// One book's highlights, deduped by the frozen `highlight_id` anchors.
+    async fn fetch_book(win: &tauri::WebviewWindow, asin: &str) -> Result<Vec<Highlight>, ScrapeError> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<Highlight> = Vec::new();
+        let page: RowsResult = Self::eval_json(win, &fetch_book_script(asin)).await?;
+        if signed_out(&page.url) {
+            return Err(ScrapeError::Auth);
+        }
+        if !page.ok {
+            return Err(ScrapeError::Drift(format!(
+                "row extract error: {} | {}",
+                page.err,
+                Self::report(win).await
+            )));
+        }
+        for row in page.rows {
+            let position = if !row.location.is_empty() {
+                row.location.clone()
+            } else if !row.page.is_empty() {
+                row.page.clone()
+            } else {
+                format!("{:06}", row.seq + 1)
+            };
+            let id = highlight_id(&row.text, &position);
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            out.push(Highlight {
+                id,
+                text: row.text,
+                note: row.note,
+                location: opt(row.location),
+                page: opt(row.page),
+                color: opt(row.color),
+            });
+        }
+        debug!("fetch {asin}: {} highlights", out.len());
+        Ok(out)
+    }
+
+    async fn report(win: &tauri::WebviewWindow) -> String {
+        match Self::eval_json::<serde_json::Value>(win, &page_report_script()).await {
+            Ok(v) => v.to_string(),
+            Err(e) => format!("(report eval failed: {e})"),
+        }
     }
 }
 
@@ -477,69 +522,68 @@ fn opt(s: String) -> Option<String> {
     }
 }
 
-fn urlencoding(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn js_builders_embed_all_frozen_selectors() {
-        let lib = library_script();
-        let rows = highlights_script();
-        let ready = ready_script();
+    fn page_scripts_embed_frozen_selectors() {
+        let lib = discover_script();
+        let rows = fetch_book_script("B0TEST");
         let cases: Vec<(&str, &[&str])> = vec![
-            (lib.as_str(), &[sel::LIBRARY_BOOK, sel::BOOK_TITLE, sel::BOOK_AUTHOR, sel::BOOK_COVER, sel::ANNOTATED_DATE]),
+            (
+                lib.as_str(),
+                &[
+                    sel::LIBRARY_BOOK,
+                    sel::LIBRARY_CONTAINER,
+                    sel::LIBRARY_SCROLLER,
+                    sel::LIBRARY_NEXT,
+                    sel::BOOK_TITLE,
+                    sel::BOOK_AUTHOR,
+                    sel::BOOK_COVER,
+                    sel::ANNOTATED_DATE,
+                ],
+            ),
             (
                 rows.as_str(),
                 &[
-                    sel::HIGHLIGHT_ROW,
+                    sel::ANNOTATIONS_HOST,
+                    sel::CONTENT_LIMIT_STATE,
+                    sel::NEXT_PAGE_TOKEN,
                     sel::HIGHLIGHT_TEXT,
                     sel::NOTE,
                     sel::LOCATION,
                     sel::NOTE_HEADER,
                     sel::HIGHLIGHT_COLOR,
-                    sel::CONTENT_LIMIT_STATE,
-                    sel::NEXT_PAGE_TOKEN,
                 ],
             ),
-            (ready.as_str(), &[READY_PROBE]),
         ];
         for (js, selectors) in cases {
             for s in selectors {
                 assert!(js.contains(&format!("{s:?}")), "selector {s} missing from compiled JS");
             }
         }
+        assert!(lib.contains(NOTEBOOK_URL) && rows.contains(NOTEBOOK_URL), "scripts must fetch the live endpoint");
+        assert!(rows.contains("B0TEST"), "asin must compile into the fetch script");
     }
 
     #[test]
-    fn js_scripts_self_catch() {
+    fn page_scripts_self_catch() {
         // eval_with_callback swallows page exceptions; scripts must return {ok:false}
-        for js in [library_script(), highlights_script(), ready_script()] {
+        for js in [discover_script(), fetch_book_script("X"), page_report_script()] {
             assert!(js.contains("try {") && js.contains("ok: false"), "no self-catch: {js}");
         }
     }
 
     #[test]
     fn payload_json_maps_to_model() {
-        // What the injected script hands back for the fixture-shaped rows:
+        // What the fetch script hands back for fixture-shaped rows:
         // Rust computes ids, keeps nulls null, dedupes by id.
-        let raw = r#"{"ok":true,"url":"https://read.amazon.com/notebook","state":"s","token":"",
+        let raw = r#"{"ok":true,"url":"https://read.amazon.com/notebook?asin=B1",
           "rows":[{"text":"Process is better than product.","note":"","location":"456","page":"","color":"blue","seq":0},
                   {"text":"Process is better than product.","note":"","location":"456","page":"","color":"blue","seq":1}]}"#;
         let parsed: RowsResult = serde_json::from_str(raw).unwrap();
-        assert!(parsed.ok && parsed.token.is_empty());
+        assert!(parsed.ok && parsed.err.is_empty());
         assert_eq!(parsed.rows.len(), 2);
         let id = highlight_id(&parsed.rows[0].text, &parsed.rows[0].location);
         assert_eq!(id, highlight_id("Process is better than product.", "456"));
@@ -550,11 +594,5 @@ mod tests {
     fn signin_urls_detected() {
         assert!(signed_out("https://www.amazon.com/ap/signin?openid.return=1"));
         assert!(!signed_out("https://read.amazon.com/notebook?asin=B0ABC12345"));
-    }
-
-    #[test]
-    fn book_url_encodes_params() {
-        let u = Amazon::book_url("B0ABC 12345", "", "").to_string();
-        assert_eq!(u, "https://read.amazon.com/notebook?asin=B0ABC%2012345&contentLimitState=&token=");
     }
 }
