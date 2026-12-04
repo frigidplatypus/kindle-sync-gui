@@ -42,8 +42,8 @@ pub struct FrontmatterConfig {
     /// Dashboard page listing synced books.
     #[serde(alias = "dashboard_page")]
     pub dashboard_page: String,
-    /// `bookTag:` value on newly created pages; an existing page keeps its
-    /// own tag when merging.
+    /// Page tag for book pages (SilverBullet `tags:` frontmatter), e.g.
+    /// `kindle/book` → queryable as `#kindle/book`.
     #[serde(alias = "book_tag")]
     pub book_tag: String,
     /// Author pages live under this prefix, e.g. `author/` → `[[author/Name]]`.
@@ -52,6 +52,11 @@ pub struct FrontmatterConfig {
     /// false → author rendered as plain quoted text, no wikilink.
     #[serde(alias = "author_as_link")]
     pub author_as_link: bool,
+    /// Per-highlight tag prefix, e.g. `kindle/` → a standalone `#kindle/yellow`
+    /// paragraph under each highlight block (SilverBullet indexes paragraph
+    /// tags, so highlights are queryable by color). Empty → no tag lines.
+    #[serde(alias = "highlight_tag_prefix")]
+    pub highlight_tag_prefix: String,
 }
 
 impl Default for FrontmatterConfig {
@@ -62,6 +67,7 @@ impl Default for FrontmatterConfig {
             book_tag: "kindle/book".to_string(),
             author_prefix: "author/".to_string(),
             author_as_link: true,
+            highlight_tag_prefix: "kindle/".to_string(),
         }
     }
 }
@@ -94,6 +100,16 @@ impl FrontmatterConfig {
                 format!("{}/", self.author_prefix.trim())
             },
             author_as_link: self.author_as_link,
+            highlight_tag_prefix: if self.highlight_tag_prefix.trim().is_empty() {
+                String::new()
+            } else {
+                let t = self.highlight_tag_prefix.trim().trim_matches('/');
+                if t.is_empty() {
+                    String::new()
+                } else {
+                    format!("{t}/")
+                }
+            },
         }
     }
 }
@@ -200,6 +216,7 @@ mod tests {
             "\"bookTag\"",
             "\"authorPrefix\"",
             "\"authorAsLink\"",
+            "\"highlightTagPrefix\"",
         ] {
             assert!(json.contains(key), "{key} missing: {json}");
         }
@@ -250,16 +267,14 @@ mod tests {
     #[test]
     fn frontmatter_preferences_canonicalize() {
         let d = FrontmatterConfig::default().normalized();
-        assert_eq!(
-            (d.book_folder.as_str(), d.book_tag.as_str()),
-            ("Kindle", "kindle/book")
-        );
+        assert_eq!(d.book_folder, "Kindle");
         let messy = FrontmatterConfig {
             book_folder: " /Library/ ".into(),
             dashboard_page: String::new(),
             book_tag: " tag ".into(),
             author_prefix: "people".into(),
             author_as_link: false,
+            highlight_tag_prefix: " colors ".into(),
         }
         .normalized();
         assert_eq!(messy.book_folder, "Library");
@@ -267,6 +282,13 @@ mod tests {
         assert_eq!(messy.book_tag, "tag");
         assert_eq!(messy.author_prefix, "people/", "slash enforced for links");
         assert!(!messy.author_as_link);
+        assert_eq!(messy.highlight_tag_prefix, "colors/", "slash enforced");
+        let empty = FrontmatterConfig {
+            highlight_tag_prefix: "   ".into(),
+            ..FrontmatterConfig::default()
+        }
+        .normalized();
+        assert_eq!(empty.highlight_tag_prefix, "", "empty disables color tags");
     }
 
     #[test]

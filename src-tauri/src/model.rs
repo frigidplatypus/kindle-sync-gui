@@ -38,6 +38,33 @@ impl DataFile {
     }
 }
 
+/// `last_annotated` from Amazon's library card is human-readable
+/// (`"Friday, April 19, 2013"` or `"October 24, 2021"`); SilverBullet's date
+/// attribute wants `YYYY-MM-DD`. Normalize on render: parse with chrono, fall
+/// back to the original string when it can't be parsed (loud, never silent).
+pub fn normalize_date(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    // Already ISO-8601-ish (YYYY-MM-DD…): keep as-is.
+    if raw.len() >= 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
+        return raw.to_string();
+    }
+    for fmt in [
+        "%A, %B %d, %Y",
+        "%B %d, %Y",
+        "%A %B %d, %Y",
+        "%B %d %Y",
+        "%d %B %Y",
+    ] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&format!("{raw} 00:00:00"), &format!("{fmt} %T")) {
+            return dt.format("%Y-%m-%d").to_string();
+        }
+    }
+    raw.to_string()
+}
+
 /// Stable merge key, byte-identical to predecessor
 /// `fetcher/kindle_fetch_highlights.py::highlight_id`:
 /// `"h" + sha1(text_utf8).hex[:8] + "_l" + int(digits(position)):06d`,
@@ -105,6 +132,18 @@ mod tests {
         let id = highlight_id("When people like you, they see the best in you.", "123");
         assert!(regex_shape(&id));
         assert_ne!(id, "h9f8a7b6c_l000123"); // fixture ids are illustrative, not derived
+    }
+
+    #[test]
+    fn normalize_date_handles_amazon_formats() {
+        // Amazon library card: "Friday, April 19, 2013" or "October 24, 2021"
+        assert_eq!(normalize_date("Friday, April 19, 2013"), "2013-04-19");
+        assert_eq!(normalize_date("October 24, 2021"), "2021-10-24");
+        assert_eq!(normalize_date("  Monday, January 8, 2018  "), "2018-01-08");
+        assert_eq!(normalize_date("2026-01-02"), "2026-01-02", "ISO passes through");
+        assert_eq!(normalize_date("2026-01-02T00:00:00Z"), "2026-01-02T00:00:00Z");
+        assert_eq!(normalize_date(""), "");
+        assert_eq!(normalize_date("not a date"), "not a date", "unparseable stays loud");
     }
 
     fn regex_shape(id: &str) -> bool {

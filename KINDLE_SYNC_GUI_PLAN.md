@@ -95,7 +95,7 @@ contract below.
 - highlight id: `"h" + sha1(text_utf8).hex[:8] + "_l" + position(6d)`;
   position = `location` else `page` else sequential index within the book
 - block anchor: `^## (h[0-9a-f]{8}_l\d{6})$` — merge splits on this
-- data schema (below), `bookTag`/`asin` frontmatter keys, one blank line
+- data schema (below), `asin` frontmatter key, one blank line
   between blocks, path `<space>/.kindle/kindle-highlights.json`
 
 **Configurable via frontmatter pane (presentation only, render-side in the Lua

@@ -13,8 +13,11 @@
     "windows": [
       {
         "title": "Kindle Sync",
-        "width": 520,
-        "height": 760,
+        "width": 1100,
+        "height": 720,
+        "minWidth": 860,
+        "minHeight": 560,
+        "center": true,
         "resizable": true
       }
     ],

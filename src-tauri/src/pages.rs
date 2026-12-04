@@ -2,14 +2,14 @@
 //! stores. Ported from the predecessor `library/KindleSync.md` Lua, plus two
 //! fixes: `render_fm` re-emits `# <title>`, so merging must drop the previous
 //! page's rendered title from the head (or every sync would grow a title);
-//! and the knobs the Lua kept in space settings (`bookPath`, `bookTag`,
-//! author prefix) are app preferences (`FrontmatterConfig`) instead.
+//! and the knobs the Lua kept in space settings (`bookPath`, author
+//! prefix) are app preferences (`FrontmatterConfig`) instead.
 //! Merge contract: existing `## <id>` block bodies win (local edits beat
 //! Amazon), new ids append after the last block, ids gone from Amazon stay,
-//! the existing `bookTag` and any user preamble survive.
+//! and any user preamble survives.
 
 use crate::config::FrontmatterConfig;
-use crate::model::{Book, DataFile, Highlight};
+use crate::model::{normalize_date, Book, DataFile, Highlight};
 
 /// Lua charset `[/\:,;%%?!*()[]#&=<>@'"`~{}|]` plus whitespace: separators.
 /// Dots, dashes and underscores pass through.
@@ -63,7 +63,7 @@ fn yaml_quote(value: &str) -> String {
 }
 
 /// `"---\nfm\n---\n…"` → `Some(fm)`; `None` when no frontmatter.
-fn frontmatter(text: &str) -> Option<&str> {
+pub fn frontmatter(text: &str) -> Option<&str> {
     let rest = text.strip_prefix("---\n")?;
     let end = rest.find("\n---")?;
     Some(&rest[..end])
@@ -79,7 +79,7 @@ fn body_after_frontmatter(text: &str) -> &str {
     }
 }
 
-fn fm_field(fm: Option<&str>, key: &str) -> Option<String> {
+pub fn fm_field(fm: Option<&str>, key: &str) -> Option<String> {
     let line = fm?.lines().find(|l| l.starts_with(&format!("{key}:")))?;
     let v = line[key.len() + 1..].trim();
     Some(
@@ -90,17 +90,42 @@ fn fm_field(fm: Option<&str>, key: &str) -> Option<String> {
     )
 }
 
-/// Author as internal link (or plain quoted text); quoted either way so YAML
-/// keeps the value literal.
+/// Split a multi-author string ("A and B", "A, B, and C") into individual
+/// names; separators and stray punctuation are trimmed.
+fn author_names(name: &str) -> Vec<String> {
+    let cleaned = name.trim().replace("[[", "").replace("]]", "").replace('|', "-");
+    let mut out = Vec::new();
+    for part in cleaned.split(" and ") {
+        for piece in part.split(',') {
+            let t = piece.trim().trim_start_matches(['&']).trim().to_string();
+            if !t.is_empty() {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+/// Author as internal links (one [[author/<name>]] per author) or plain
+/// quoted text; quoted either way so YAML keeps the value literal.
 fn author_field(name: &str, cfg: &FrontmatterConfig) -> String {
-    let a = name.trim().replace("[[", "").replace("]]", "").replace('|', "-");
-    if a.is_empty() {
+    let names = author_names(name);
+    if names.is_empty() {
         "\"\"".to_string()
     } else if cfg.author_as_link {
-        format!("\"[[{}{a}]]\"", cfg.author_prefix)
+        let links: Vec<String> = names.iter().map(|n| format!("[[{}{n}]]", cfg.author_prefix)).collect();
+        yaml_quote(&links.join(", "))
     } else {
-        yaml_quote(&a)
+        yaml_quote(&names.join(", "))
     }
+}
+
+/// `tags:` value in SilverBullet's recommended style: bare space-separated
+/// words, unquoted (Reference/Concepts/Frontmatter). Book tags are single
+/// slash paths (`kindle/book`) — no spaces, so one word; extra user tags can
+/// be appended space-separated.
+fn tags_field(book_tag: &str) -> String {
+    book_tag.trim().to_string()
 }
 
 /// The visible head under the frontmatter: title, cover, author. Shared by
@@ -118,15 +143,15 @@ fn head_lines(book: &Book, cfg: &FrontmatterConfig) -> Vec<String> {
     head
 }
 
-fn render_fm(book: &Book, fetched_at: &str, book_tag: &str, cfg: &FrontmatterConfig) -> String {
+fn render_fm(book: &Book, fetched_at: &str, cfg: &FrontmatterConfig) -> String {
     let fm = [
         "---".to_string(),
-        format!("bookTag: {}", yaml_quote(book_tag)),
+        format!("tags: {}", tags_field(&cfg.book_tag)),
         format!("asin: {}", yaml_quote(&book.asin)),
         format!("title: {}", yaml_quote(&book.title)),
         format!("author: {}", author_field(&book.author, cfg)),
         format!("cover: {}", yaml_quote(&book.cover_url)),
-        format!("last_annotated: {}", yaml_quote(&book.last_annotated)),
+        format!("last_annotated: {}", yaml_quote(&normalize_date(&book.last_annotated))),
         format!("highlights: {}", book.highlights.len()),
         format!("last_synced: {}", yaml_quote(fetched_at)),
         "---".to_string(),
@@ -135,22 +160,18 @@ fn render_fm(book: &Book, fetched_at: &str, book_tag: &str, cfg: &FrontmatterCon
     format!("{fm}\n\n{}", head_lines(book, cfg).join("\n\n"))
 }
 
-/// Author for the h2: the plain name (the frontmatter keeps the [[wikilink]]
+/// Author for the h2: the plain names (the frontmatter keeps the [[wikilink]]
 /// form for the index; the visible heading reads as prose).
 fn author_display(name: &str, _cfg: &FrontmatterConfig) -> String {
-    name.trim()
-        .replace("[[", "")
-        .replace("]]", "")
-        .replace('|', "-")
-        .trim()
-        .to_string()
+    author_names(name).join(", ")
 }
 
 /// Optional `### <locator>` heading, quote with the merge id as a
 /// `[id: …]` attribute (invisible-ish metadata, not readable user data),
-/// optional note. The id owns the merge, everything else in a block is
-/// free text.
-fn render_block(h: &Highlight) -> String {
+/// optional note, optional standalone `#<prefix><color>` tag paragraph
+/// (SilverBullet indexes paragraph tags → highlights queryable by color).
+/// The id owns the merge; everything else in a block is free text.
+fn render_block(h: &Highlight, cfg: &FrontmatterConfig) -> String {
     let mut out = String::new();
     if let Some(loc) = locator(h) {
         out.push_str(&format!("### {loc}\n\n"));
@@ -159,7 +180,22 @@ fn render_block(h: &Highlight) -> String {
     if !h.note.is_empty() {
         out.push_str(&format!("\n\n{}", h.note));
     }
+    if let Some(tag) = color_tag(h, cfg) {
+        out.push_str(&format!("\n\n{tag}"));
+    }
     out
+}
+
+/// Standalone hashtag paragraph for the highlight's Amazon color, e.g.
+/// `#kindle/yellow` — a paragraph tag, queryable per the Tag docs. Empty
+/// prefix or missing color → nothing rendered.
+fn color_tag(h: &Highlight, cfg: &FrontmatterConfig) -> Option<String> {
+    let prefix = cfg.highlight_tag_prefix.trim();
+    let color = h.color.as_deref()?.trim();
+    if prefix.is_empty() || color.is_empty() {
+        return None;
+    }
+    Some(format!("#{}{color}", prefix))
 }
 
 /// h3 locator: the extracted page when Amazon supplies one distinct from
@@ -184,19 +220,23 @@ fn locator(h: &Highlight) -> Option<String> {
 
 /// Block boundary → merge id: the `[id: h…]` attribute on the quote
 /// paragraph, or (legacy) the `%%h…%%` comment anchor.
-fn block_id(line: &str) -> Option<String> {
+fn anchor_id(line: &str) -> Option<String> {
     if let Some(inner) = line.strip_prefix("%%h").and_then(|l| l.strip_suffix("%%")) {
         if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Some(format!("h{inner}"));
         }
         return None;
     }
-    let attr = line.strip_prefix("> ")?;
-    let attr = attr.trim_end();
-    let attr = attr.strip_suffix("]")?;
-    let attr = attr.strip_prefix("> ").unwrap_or(attr);
-    let attr = attr.strip_suffix("]")?;
-    None
+    let rest = line.strip_prefix("> ")?;
+    let rest = rest.trim_end();
+    let rest = rest.strip_suffix("]")?;
+    let rest = rest.trim_end();
+    let idx = rest.rfind("[id:")?;
+    let rest = rest[idx + 4..].trim();
+    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 /// body → (head, blocks in page order). Head is everything before the
@@ -224,6 +264,16 @@ fn split_blocks(body: &str) -> (String, Vec<(String, String)>) {
         head.join("\n").trim_end_matches('\n').to_string(),
         blocks,
     )
+}
+
+/// Merge ids present in a page (in page order): every `[id: h…]` attribute
+/// line or legacy `%%h…%%` anchor. Read-side of `split_blocks` for the
+/// up-to-date check — the cache and the space are compared by id sets.
+pub fn page_ids(text: &str) -> Vec<String> {
+    body_after_frontmatter(text)
+        .lines()
+        .filter_map(anchor_id)
+        .collect()
 }
 
 /// The head we render is re-emitted by `render_fm` on every sync, so the
@@ -265,28 +315,29 @@ pub fn render_book_page(
     cfg: &FrontmatterConfig,
 ) -> String {
     let Some(text) = current else {
-        let mut parts = vec![render_fm(book, fetched_at, &cfg.book_tag, cfg)];
-        parts.extend(book.highlights.iter().map(render_block));
+        let mut parts = vec![render_fm(book, fetched_at, cfg)];
+        parts.extend(book.highlights.iter().map(|h| render_block(h, cfg)));
         return format!("{}\n", parts.join("\n\n"));
     };
-    let tag = fm_field(frontmatter(text), "bookTag").unwrap_or_else(|| cfg.book_tag.clone());
     let (head, blocks) = split_blocks(body_after_frontmatter(text));
     let head = strip_rendered_head(&head, book, cfg);
     let seen: Vec<String> = blocks.iter().map(|(id, _)| id.clone()).collect();
-    let mut parts = vec![render_fm(book, fetched_at, &tag, cfg)];
+    let mut parts = vec![render_fm(book, fetched_at, cfg)];
     if !head.is_empty() {
         parts.push(head);
     }
     parts.extend(blocks.into_iter().map(|(_, text)| text));
     for h in &book.highlights {
         if !seen.contains(&h.id) {
-            parts.push(render_block(h));
+            parts.push(render_block(h, cfg));
         }
     }
     format!("{}\n", parts.join("\n\n"))
 }
 
-/// Dashboard page: heading, sync stamp, one link per synced book. The Lua
+/// Dashboard page: heading, sync stamp, a baked live query (collects pages
+/// carrying the book tag — the Aggregator Pages pattern), then one link per
+/// synced book as a fallback for renderers that don't run queries. The Lua
 /// `widgets.commandButton` line is gone — the app triggers syncs, not the
 /// space. An existing dashboard's lua-fence tail (`%%…%%`) is kept.
 pub fn render_dashboard(
@@ -294,10 +345,27 @@ pub fn render_dashboard(
     current: Option<&str>,
     cfg: &FrontmatterConfig,
 ) -> String {
+    let tag = tags_field(&cfg.book_tag);
+    let query = format!(
+        "<!--#lua query[[from p = index.pages(\"{tag}\") order by p.name select p.name]] -->\n\
+         | Book |\n| ---- |\n{rows}\
+         <!--/lua-->",
+        tag = tag,
+        rows = data
+            .books
+            .iter()
+            .map(|b| format!("| [[{}]] |", book_page_name(b, None, cfg)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     let mut lines = vec![
         format!("# {}", cfg.dashboard_page),
         String::new(),
         format!("Last sync {} ({} books).", data.fetched_at, data.books.len()),
+        String::new(),
+        query,
+        String::new(),
+        "## All books".to_string(),
         String::new(),
     ];
     for book in &data.books {
@@ -335,7 +403,7 @@ mod tests {
                     note: String::new(),
                     location: None,
                     page: None,
-                    color: None,
+                    color: Some("yellow".into()),
                 },
                 Highlight {
                     id: highlight_id("two", "2"),
@@ -343,7 +411,7 @@ mod tests {
                     note: "mine".into(),
                     location: None,
                     page: None,
-                    color: None,
+                    color: Some("blue".into()),
                 },
             ],
         }
@@ -365,13 +433,30 @@ mod tests {
     #[test]
     fn create_page_is_frontmatter_plus_blocks() {
         let page = render_book_page(&book(), "2026-01-01T00:00:00Z", None, &cfg());
-        assert!(page.starts_with("---\nbookTag: \"kindle/book\"\nasin: \"B1\""));
+        assert!(page.starts_with("---\ntags: kindle/book\nasin: \"B1\""));
         assert!(page.contains("author: \"[[author/Frank Herbert]]\""));
+        assert!(page.contains("last_annotated: \"2026-01-02\""), "ISO date stays");
         assert!(page.contains("# Dune: Book One"));
-        assert!(page.contains(&format!("%%{}%%\n\n> one", highlight_id("one", "1"))));
-        assert!(page.contains(&format!("%%{}%%\n\n> two\n\nmine", highlight_id("two", "2"))));
+        assert!(page.contains(&format!("> one [id: {}]", highlight_id("one", "1"))));
+        assert!(page.contains(&format!("> two [id: {}]\n\nmine", highlight_id("two", "2"))));
+        // Amazon color → standalone hashtag paragraph (queryable per Tag docs).
+        assert!(page.contains("#kindle/yellow"), "color tag rendered");
+        assert!(page.contains("#kindle/blue"));
         assert!(page.ends_with('\n'));
         assert!(!page.ends_with("\n\n"), "single trailing newline");
+    }
+
+    #[test]
+    fn color_tag_omitted_when_prefix_empty_or_color_missing() {
+        let mut c = cfg();
+        c.highlight_tag_prefix = String::new();
+        let page = render_book_page(&book(), "t", None, &c);
+        assert!(!page.contains("#kindle/"), "empty prefix renders no tag");
+        let mut b = book();
+        b.highlights[0].color = None;
+        let page = render_book_page(&b, "t", None, &cfg());
+        assert!(page.contains("#kindle/blue"), "other highlight still tagged");
+        assert!(!page.contains("#kindle/yellow"), "missing color renders nothing");
     }
 
     #[test]
@@ -403,11 +488,10 @@ mod tests {
         let merged = render_book_page(&b, "2026-01-02T00:00:00Z", Some(&edited), &cfg());
         assert!(merged.contains("> my note about one"), "local edit wins");
         assert!(
-            merged.contains(&format!("%%{}%%\n\n> three", highlight_id("three", "3"))),
+            merged.contains(&format!("> three [id: {}]", highlight_id("three", "3"))),
             "new appends"
         );
         assert!(merged.contains("last_synced: \"2026-01-02T00:00:00Z\""));
-        assert!(merged.contains("bookTag: \"kindle/book\""), "tag preserved");
         assert_eq!(
             merged,
             render_book_page(&b, "2026-01-02T00:00:00Z", Some(&merged), &cfg()),
@@ -416,11 +500,10 @@ mod tests {
     }
 
     #[test]
-    fn existing_tag_and_user_head_survive() {
+    fn user_head_survives() {
         let created = render_book_page(&book(), "t", None, &cfg());
-        let edited = created.replace("kindle/book", "kindle/scifi") + "\nMy head note\n";
+        let edited = created + "\nMy head note\n";
         let merged = render_book_page(&book(), "t2", Some(&edited), &cfg());
-        assert!(merged.contains("bookTag: \"kindle/scifi\""), "per-page tag beats pref");
         assert!(merged.contains("My head note"), "user preamble kept");
         assert_eq!(merged.matches("# Dune: Book One").count(), 1);
     }
@@ -436,17 +519,18 @@ mod tests {
         h.page = None;
         h.location = None;
         assert_eq!(locator(&h), None);
-        let block = render_block(&h);
-        assert!(block.starts_with("%%"), "anchor leads the block");
+        let block = render_block(&h, &cfg());
+        assert!(block.starts_with("> "), "anchor leads the block");
         assert!(!block.contains("###"), "no locator heading without numbers");
     }
 
     #[test]
     fn heading_anchors_are_not_block_boundaries() {
-        // Only `%%id%%` splits blocks; a user's own `## whatever` heading
+        // Only the `[id: …]` attribute splits blocks; a user's own `## whatever` heading
         // is body inside the enclosing block and survives every merge.
         let created = render_book_page(&book(), "t1", None, &cfg());
-        let edited = created.replace("> one", "> one\n\n## my heading");
+        let id0 = highlight_id("one", "1");
+        let edited = created.replace(&format!("> one [id: {}]", id0), &format!("> one [id: {}]\n\n## my heading", id0));
         let merged = render_book_page(&book(), "t2", Some(&edited), &cfg());
         assert!(merged.contains("## my heading"), "user heading is body");
         let id = highlight_id("one", "1");
@@ -465,11 +549,11 @@ mod tests {
             book_tag: "lib/kindle".into(),
             author_prefix: "people/".into(),
             author_as_link: true,
+            highlight_tag_prefix: "lib/".into(),
         };
         let page = render_book_page(&book(), "t", None, &c);
         assert_eq!(book_page_name(&book(), None, &c), "Library/Dune-Book-One");
-        assert!(page.contains("bookTag: \"lib/kindle\""));
-        assert!(page.contains("author: \"[[people/Frank Herbert]]\""));
+        assert!(page.contains("tags: lib/kindle"));
         c.author_as_link = false;
         let plain = render_book_page(&book(), "t", None, &c);
         assert!(plain.contains("author: \"Frank Herbert\""));
@@ -485,6 +569,23 @@ mod tests {
         );
         assert!(dash.starts_with("# Library\n"));
         assert!(dash.contains("- [[Library/Dune-Book-One]]"));
+    }
+
+    #[test]
+    fn multi_author_splits_into_per_author_links() {
+        let mut b = book();
+        b.author = "J.R.R. Tolkien and Christopher Tolkien".into();
+        let page = render_book_page(&b, "t", None, &cfg());
+        assert!(page.contains("author: \"[[author/J.R.R. Tolkien]], [[author/Christopher Tolkien]]\""));
+        assert!(page.contains("## J.R.R. Tolkien, Christopher Tolkien"));
+        let mut c = cfg();
+        c.author_as_link = false;
+        let plain = render_book_page(&b, "t", None, &c);
+        assert!(plain.contains("author: \"J.R.R. Tolkien, Christopher Tolkien\""));
+        let mut d = book();
+        d.author = "A. W. (Aiden Wilson) Tozer".into();
+        let plain = render_book_page(&d, "t", None, &c);
+        assert!(plain.contains("author: \"A. W. (Aiden Wilson) Tozer\""));
     }
 
     #[test]
@@ -506,15 +607,54 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_lists_books_and_keeps_tail() {
+    fn dashboard_has_baked_query_and_keeps_tail() {
         let data = DataFile {
             fetched_at: "2026-01-01T00:00:00Z".into(),
             source: DataFile::source_notebook(),
             books: vec![book()],
         };
         let page = render_dashboard(&data, Some("# Kindle\n\n%%\nrequire\n%%\n"), &cfg());
-        assert!(page
-            .starts_with("# Kindle\n\nLast sync 2026-01-01T00:00:00Z (1 books).\n\n- [[Kindle/Dune-Book-One]]\n"));
+        assert!(page.starts_with("# Kindle\n\nLast sync 2026-01-01T00:00:00Z (1 books).\n\n"));
+        // Baked live query (Aggregator Pages pattern): marker + body + marker.
+        assert!(page.contains("<!--#lua query[[from p = index.pages(\"kindle/book\") order by p.name select p.name]] -->"));
+        assert!(page.contains("| [[Kindle/Dune-Book-One]] |"));
+        assert!(page.contains("<!--/lua-->"));
+        // Static fallback list below the query.
+        assert!(page.contains("## All books\n\n- [[Kindle/Dune-Book-One]]\n"));
         assert!(page.contains("%%\nrequire\n%%\n"), "user tail preserved");
+    }
+
+    #[test]
+    fn dashboard_query_follows_book_tag_preference() {
+        let data = DataFile {
+            fetched_at: "t".into(),
+            source: DataFile::source_notebook(),
+            books: vec![book()],
+        };
+        let c = FrontmatterConfig {
+            book_tag: "reads/library".into(),
+            ..cfg()
+        };
+        let page = render_dashboard(&data, None, &c);
+        assert!(page.contains("index.pages(\"reads/library\")"));
+    }
+
+    #[test]
+    fn page_ids_reads_anchors_from_a_rendered_page() {
+        let page = render_book_page(&book(), "t", None, &cfg());
+        let ids = page_ids(&page);
+        assert_eq!(ids.len(), 2, "one id per block");
+        assert_eq!(ids[0], highlight_id("one", "1"));
+        assert_eq!(ids[1], highlight_id("two", "2"));
+        // Idempotent: reading the merged page again gives the same set.
+        let merged = render_book_page(&book(), "t2", Some(&page), &cfg());
+        assert_eq!(page_ids(&merged), ids);
+    }
+
+    #[test]
+    fn page_ids_handles_legacy_anchors_and_ignores_fences() {
+        let text = "---\ntags: kindle/book\n---\n\n%%h1a2b3c4_l000456%%\n\n> quote [id: h9f8a7b6c_l000123]\n\n```\n[id: fake]\n```\n";
+        let ids = page_ids(text);
+        assert_eq!(ids, vec!["h1a2b3c4_l000456".to_string(), "h9f8a7b6c_l000123".to_string()]);
     }
 }

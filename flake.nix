@@ -65,7 +65,6 @@
 
           buildAndTestSubdir = "src-tauri";
           cargoLock.lockFile = ./src-tauri/Cargo.lock;
-          cargoHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
           cargoBuildFlags = [
             "--features"
             "tauri/custom-protocol"
@@ -80,12 +79,13 @@
           ];
           buildInputs = linuxDeps pkgs;
 
-          # Vanilla TS/Vite frontend lands where tauri.conf.json
-          # (frontendDist = "../dist") looks for it, relative to src-tauri/.
-          preBuild = ''
-            mkdir -p $src/dist
-            cp -r ${frontend pkgs}/* $src/dist/
-          '';
+          # tauri-build embeds assets from frontendDist (tauri.conf.json says
+          # "../dist", resolved relative to src-tauri/). The nix source tree is
+          # read-only, so point frontendDist at the built frontend derivation
+          # via TAURI_CONFIG (merged into the parsed config at build time).
+          env.TAURI_CONFIG = builtins.toJSON {
+            build = { frontendDist = "${frontend pkgs}"; };
+          };
 
           postInstall = ''
             wrapProgram $out/bin/kindle-sync-gui \

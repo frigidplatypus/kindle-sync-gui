@@ -23,6 +23,56 @@ use crate::model::{highlight_id, Book, DataFile, Highlight};
 pub const WINDOW_LABEL: &str = "amazon";
 pub const NOTEBOOK_URL: &str = "https://read.amazon.com/notebook";
 
+/// Progress overlay injected into the Amazon page during the fetch phase:
+/// a full-window scrim with a centered card (the page underneath keeps
+/// running its same-origin XHRs). `window.__ksProgress(phase, done, total)`
+/// is the update hook; `total = 0` renders the indeterminate state.
+const BANNER_JS: &str = r#"(function(){ try {
+  if (window.__ksBanner) return;
+  var s = document.createElement('style');
+  s.textContent = [
+    '#ks-banner { position: fixed; inset: 0; z-index: 2147483647;',
+    '  display: flex; align-items: center; justify-content: center;',
+    '  background: rgba(19, 25, 33, .88); font: 14px/1.5 system-ui, sans-serif;',
+    '  color: #fff; }',
+    '#ks-banner .card { text-align: center; max-width: 420px; width: 70%;',
+    '  padding: 2rem 2.25rem; border-radius: 12px;',
+    '  background: #232f3e; box-shadow: 0 12px 40px rgba(0,0,0,.5); }',
+    '#ks-banner .t { font-size: 1.15rem; font-weight: 600; margin-bottom: 1.1rem;',
+    '  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+    '#ks-banner .b { height: 8px; border-radius: 4px; overflow: hidden;',
+    '  background: rgba(255,255,255,.18); }',
+    '#ks-banner .f { height: 100%; width: 0%; border-radius: 4px;',
+    '  background: #f0c14b; transition: width .25s ease; }',
+    '#ks-banner .c { margin-top: .8rem; font-size: .9rem; opacity: .85; }',
+    '#ks-banner.ind .f { width: 30%; animation: ks-slide 1.2s ease-in-out infinite; }',
+    '@keyframes ks-slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }',
+  ].join('\n');
+  document.head.appendChild(s);
+  var b = document.createElement('div');
+  b.id = 'ks-banner';
+  b.innerHTML = '<div class="card"><div class="t" id="ks-t">Starting…</div>' +
+    '<div class="b"><div class="f" id="ks-f"></div></div>' +
+    '<div class="c" id="ks-c"></div></div>';
+  (document.body || document.documentElement).appendChild(b);
+  window.__ksBanner = true;
+  window.__ksProgress = function (phase, done, total) {
+    var t = document.getElementById('ks-t'), f = document.getElementById('ks-f');
+    var c = document.getElementById('ks-c');
+    if (!t || !f || !c) return;
+    t.textContent = phase;
+    if (total > 0) {
+      b.classList.remove('ind');
+      f.style.width = Math.round(100 * done / total) + '%';
+      c.textContent = done + ' / ' + total + ' books';
+    } else {
+      b.classList.add('ind');
+      f.style.width = '';
+      c.textContent = '';
+    }
+  };
+} catch (e) {} })()"#;
+
 /// Single place to update on Amazon DOM drift. Fallback selectors carry the
 /// live page's current structure (library container + rows), not just the
 /// historical `kp-notebook-*` classes.
@@ -35,12 +85,12 @@ mod sel {
     pub const BOOK_AUTHOR: &str = "p.kp-notebook-searchable";
     pub const BOOK_COVER: &str = ".kp-notebook-cover-image";
     pub const ANNOTATED_DATE: &str = "input[id^='kp-notebook-annotated-date']";
-    pub const ANNOTATIONS_HOST: &str = "#kp-notebook-annotations";
+    pub const ANNOTATIONS_HOST: &str = "#kp-notebook-annotations, .kp-notebook-annotations";
     pub const ANNOTATION_ROW: &str = ".a-row.a-spacing-base";
     pub const CONTENT_LIMIT_STATE: &str = ".kp-notebook-content-limit-state";
     pub const NEXT_PAGE_TOKEN: &str = ".kp-notebook-annotations-next-page-start";
-    pub const HIGHLIGHT_TEXT: &str = "#highlight";
-    pub const NOTE: &str = "#note";
+    pub const HIGHLIGHT_TEXT: &str = "#highlight, .kp-notebook-highlight";
+    pub const NOTE: &str = "#note, .kp-notebook-note";
     pub const LOCATION: &str = "input[id^='kp-annotation-location']";
     pub const NOTE_HEADER: &str = "#annotationHighlightHeader, #annotationNoteHeader";
     pub const HIGHLIGHT_COLOR: &str = ".kp-notebook-highlight";
@@ -246,6 +296,9 @@ pub fn fetch_book_script(asin: &str) -> String {
       var doc = parse(r.html);
       var host = doc.querySelector({ANNOTATIONS_HOST:?});
       var els = host ? host.children : [];
+      if (!els.length) {{
+        els = doc.querySelectorAll({ANNOTATION_ROW:?});
+      }}
       for (var i = 0; i < els.length; i++) {{
         var row = els[i];
         if (!row.classList || !row.classList.contains('a-spacing-base')) continue;
@@ -276,6 +329,7 @@ pub fn fetch_book_script(asin: &str) -> String {
         NOTEBOOK = NOTEBOOK_URL,
         ASIN = asin,
         ANNOTATIONS_HOST = sel::ANNOTATIONS_HOST,
+        ANNOTATION_ROW = sel::ANNOTATION_ROW,
         NEXT_PAGE_TOKEN = sel::NEXT_PAGE_TOKEN,
         CONTENT_LIMIT_STATE = sel::CONTENT_LIMIT_STATE,
         HIGHLIGHT_TEXT = sel::HIGHLIGHT_TEXT,
@@ -355,15 +409,22 @@ impl Amazon {
     }
 
     /// Load the notebook document (blank hop: reused windows skip same-URL
-    /// reloads), then harvest by same-origin XHR. Window must be visible —
-    /// WebKitGTK defers JS in hidden windows.
+    /// reloads), then harvest by same-origin XHR. The window must stay
+    /// visible — WebKitGTK defers JS in hidden windows — so it stays mapped
+    /// but click-through during the fetch phase, with a progress banner
+    /// injected into the page.
     pub async fn sign_in(app: &AppHandle, profile_dir: &std::path::Path) -> Result<DataFile, ScrapeError> {
         let win = Self::window(app, profile_dir)?;
         win.show().map_err(|e| ScrapeError::Driver(e.to_string()))?;
         win.set_focus().map_err(|e| ScrapeError::Driver(e.to_string()))?;
         Self::load_notebook(&win).await?;
-        let result = Self::harvest(&win).await;
-        let _ = win.hide();
+        // Discovery may need the user to sign in — keep the window reachable.
+        let books = Self::discover(&win).await?;
+        Self::lock_click_through(&win);
+        Self::install_banner(&win);
+        let result = Self::fetch_all(&win, books).await;
+        Self::unlock_click_through(&win);
+        Self::hide_window(&win).await;
         result
     }
 
@@ -376,27 +437,59 @@ impl Amazon {
         let win = Self::window(app, profile_dir)?;
         win.show().map_err(|e| ScrapeError::Driver(e.to_string()))?;
         Self::load_notebook(&win).await?;
-        let result = Self::harvest(&win).await;
-        let _ = win.hide();
+        let books = Self::discover(&win).await?;
+        Self::lock_click_through(&win);
+        Self::install_banner(&win);
+        let result = Self::fetch_all(&win, books).await;
+        Self::unlock_click_through(&win);
+        Self::hide_window(&win).await;
         result
     }
 
-    /// Get the window onto a fresh notebook document. The blank hop forces
-    /// real document replacement (WebKit skips same-URL reloads).
-    async fn load_notebook(win: &tauri::WebviewWindow) -> Result<(), ScrapeError> {
-        let blank: Url = "about:blank".parse().expect("static url");
-        win.navigate(blank).map_err(|e| ScrapeError::Driver(e.to_string()))?;
-        tokio::time::sleep(POLL_INTERVAL).await;
-        let start: Url = NOTEBOOK_URL.parse().expect("static url");
-        win.navigate(start).map_err(|e| ScrapeError::Driver(e.to_string()))?;
-        Ok(())
+    /// Click-through: window stays mapped (JS keeps running) but ignores all
+    /// cursor events — the user cannot click, focus, or type into it.
+    fn lock_click_through(win: &tauri::WebviewWindow) {
+        Self::set_click_through(win, true);
     }
 
-    /// Library + per-book highlights. Discovery polls while the freshly
-    /// loaded document hydrates (the scroller nudge re-fires each poll);
-    /// once cards exist, every book is fetched same-origin.
-    async fn harvest(win: &tauri::WebviewWindow) -> Result<DataFile, ScrapeError> {
-        let books = Self::discover(win).await?;
+    /// Restore the scrape window's interactivity (the next sign-in must be
+    /// able to type credentials into it).
+    fn unlock_click_through(win: &tauri::WebviewWindow) {
+        Self::set_click_through(win, false);
+    }
+
+    fn set_click_through(win: &tauri::WebviewWindow, ignore: bool) {
+        if let Err(e) = win.set_ignore_cursor_events(ignore) {
+            warn!("set_ignore_cursor_events({ignore}): {e}");
+        }
+    }
+
+    /// Inject the progress banner into the Amazon page (best-effort — a page
+    /// that can't be decorated must never fail a scrape).
+    fn install_banner(win: &tauri::WebviewWindow) {
+        if let Err(e) = win.eval(BANNER_JS) {
+            warn!("install banner: {e}");
+        }
+    }
+
+    /// Push a progress tick into the page's banner (best-effort).
+    fn banner_progress(win: &tauri::WebviewWindow, phase: &str, done: usize, total: usize) {
+        let js = format!(
+            "window.__ksProgress && window.__ksProgress({}, {}, {});",
+            serde_json::to_string(phase).expect("static"),
+            done,
+            total
+        );
+        if let Err(e) = win.eval(js) {
+            warn!("banner progress: {e}");
+        }
+    }
+
+    /// Fetch every book's highlights, reporting progress in the page banner.
+    async fn fetch_all(
+        win: &tauri::WebviewWindow,
+        books: Vec<JsBook>,
+    ) -> Result<DataFile, ScrapeError> {
         let mut books: Vec<Book> = books
             .into_iter()
             .map(|b| Book {
@@ -408,10 +501,13 @@ impl Amazon {
                 highlights: vec![],
             })
             .collect();
-        for book in &mut books {
+        let total = books.len();
+        for (i, book) in books.iter_mut().enumerate() {
+            Self::banner_progress(win, &format!("Downloading {}", book.title), i, total);
             tokio::time::sleep(NAV_THROTTLE).await;
             book.highlights = Self::fetch_book(win, &book.asin).await?;
         }
+        Self::banner_progress(win, "Finishing up…", total, total);
         let data = DataFile {
             fetched_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             source: DataFile::source_notebook(),
@@ -423,6 +519,36 @@ impl Amazon {
             data.books.iter().map(|b| b.highlights.len()).sum::<usize>()
         );
         Ok(data)
+    }
+
+    /// Hide the scrape window and verify it actually went away. A single
+    /// `hide()` can be swallowed by the compositor (the window re-appears
+    /// on top); retry until `is_visible` reports false, then log loud.
+    async fn hide_window(win: &tauri::WebviewWindow) {
+        for attempt in 1..=3u8 {
+            if let Err(e) = win.hide() {
+                warn!("hide amazon window: {e}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if !win.is_visible().unwrap_or(true) {
+                return;
+            }
+            warn!("amazon window still visible after hide (attempt {attempt}/3)");
+        }
+        if win.is_visible().unwrap_or(true) {
+            error!("amazon window would not hide — close it manually");
+        }
+    }
+
+    /// Get the window onto a fresh notebook document. The blank hop forces
+    /// real document replacement (WebKit skips same-URL reloads).
+    async fn load_notebook(win: &tauri::WebviewWindow) -> Result<(), ScrapeError> {
+        let blank: Url = "about:blank".parse().expect("static url");
+        win.navigate(blank).map_err(|e| ScrapeError::Driver(e.to_string()))?;
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let start: Url = NOTEBOOK_URL.parse().expect("static url");
+        win.navigate(start).map_err(|e| ScrapeError::Driver(e.to_string()))?;
+        Ok(())
     }
 
     /// Poll discovery until the library has cards. An expired session
@@ -548,6 +674,7 @@ mod tests {
                 rows.as_str(),
                 &[
                     sel::ANNOTATIONS_HOST,
+                    sel::ANNOTATION_ROW,
                     sel::CONTENT_LIMIT_STATE,
                     sel::NEXT_PAGE_TOKEN,
                     sel::HIGHLIGHT_TEXT,

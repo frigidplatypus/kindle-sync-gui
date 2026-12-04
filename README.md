@@ -9,9 +9,12 @@ HTTP API — Sync never touches Amazon, so an expired session cannot block it.
 Standalone: no space-side page, command, or Lua to install — SilverBullet
 just receives markdown.
 
-The Amazon webview is shown **only for login**; downloads run in a hidden
-webview (sign-in, or the explicit "Re-download" button). The main window is
-preferences + cache status + sync.
+The Amazon webview is shown **only for login**; downloads run in the same
+window but **click-through** (`set_ignore_cursor_events`): it stays mapped
+(WebKitGTK defers JS in hidden windows) yet ignores every click, so you
+cannot interact with it mid-scrape. It hides itself when the scrape ends —
+if the compositor swallows the hide, the app retries and logs loudly.
+The main window is preferences + cache status + sync.
 
 ## Why a webview, not cookies
 
@@ -30,7 +33,7 @@ rendered DOM, never a cookie export.
 - A SilverBullet API key (Bearer auth; basic auth 302s).
 
 The space URL + API key are the only external inputs; everything about how
-pages are written — folder, dashboard, `bookTag`, author links — is an
+pages are written — folder, dashboard, tags, author links — is an
 app-side preference (below). No space-side configuration, ever.
 
 ## How sync writes pages
@@ -39,12 +42,28 @@ Per page: GET `/.fs/<page>.md` → merge locally → `PUT` with `If-Match`
 (carries `X-SilverBullet-Revision`; SB 3.x rejects its `ETag`).
 Your edits win — an existing `%%<id>%%` block body is never rewritten; new
 highlights append after the last block; highlights removed on Amazon stay in
-your page. The existing `bookTag` and any prose you add before the first
-block are preserved. A read-back hash check fails the sync loudly if the
+your page. Any prose you add before the first block is preserved. A read-back
+hash check fails the sync loudly if the
 bytes that landed differ. Conflicts (412) re-merge up to five times.
 
 A page mirror lands at `app_data_dir/pages/` for inspection; the space is the
 source of truth (merges read it back, so space-side edits are never lost).
+
+## Check that the space is up to date
+
+"Check up to date" (button next to Sync) reads every book page back from the
+space and compares its `[id: …]` anchors against the local cache. It is
+read-only — no writes. Per book it reports one of:
+
+- **missing** — the page doesn't exist in the space yet (never synced);
+- **behind** — the cache has highlight ids the page lacks (Sync would append
+  them);
+- **stale** — the page's `last_synced` frontmatter is older than the cache's
+  `fetched_at` (the page predates your latest download);
+- otherwise **up to date**.
+
+The summary lists every non-up-to-date book by title; an all-clear means the
+space already holds every cached highlight.
 
 ## Migrate from the timer-based predecessor
 
@@ -72,17 +91,21 @@ headless fetcher + `Library/user/KindleSync.md` space page).
   locator heading `### (Page|Location) <n>` follows it when Amazon provides
   numbers (page when distinct from location, location labeled honestly
   otherwise). `## h…` heading anchors no longer split blocks.
-- Page frontmatter keys (`bookTag`, `asin`, `title`, `author`, `cover`,
-  `last_annotated`, `highlights`, `last_synced`) and page path
+- Page frontmatter keys (`tags`, `asin`, `title`, `author`, `cover`,
+  `last_annotated` (normalized to `YYYY-MM-DD` so SilverBullet indexes it as a
+  date), `highlights`, `last_synced`) and page path
   `Kindle/<sanitize(title)>` are rendered by `src-tauri/src/pages.rs`; its
-  tests pin byte-stable re-render.
+  tests pin byte-stable re-render. `tags` (default `kindle/book`, bare
+  space-separated per the SB Frontmatter docs) makes every book page
+  queryable as `#kindle/book`; it's editable in the preferences pane.
 - Page head: `# <title>`, `![cover](<cover_url>)` (when present), `## <author>`
   (when present), each separated by a blank line. Strip-on-merge removes only
   the exact head lines we render; anything you add survives.
-- Highlight blocks: `%%<id>%%` anchor, optional `### Page N|Location N` locator,
-  `> text`, optional note. Tag a block with a standalone `#tag` paragraph under it
-  — SilverBullet indexes paragraphs with tags, so `#tag` is queryable in any
-  page via a Live Query; your tag lines are free text and survive every sync.
+- Highlight blocks: `> text [id: <id>]` anchor line (merge key), optional
+  `### Page N|Location N` locator, optional note, optional standalone
+  `#kindle/<color>` tag paragraph (Amazon highlight color → queryable
+  paragraph tag; `highlightTagPrefix` empty disables). Your own `#tag`
+  lines are free text and survive every sync.
 - Internal scrape shape: `fixtures/kindle-highlights.sample.json`
   (`fetched_at`, `source:"read.amazon.com/notebook"`,
   `books[].{asin,title,author,cover_url,last_annotated,highlights[].{id,text,note,location,page,color}}`,
@@ -109,16 +132,40 @@ path prefix kept, slashes trimmed; older snake_case files still load):
     "dashboardPage": "Kindle",
     "bookTag": "kindle/book",
     "authorPrefix": "author/",
-    "authorAsLink": true
+    "authorAsLink": true,
+    "highlightTagPrefix": "kindle/"
   },
   "ui": { "lastSyncAt": null, "lastSyncStatus": null }
 }
 ```
 
-`bookFilter: []` = all books; non-empty = only listed asins. `bookTag`/
-`authorPrefix`/`authorAsLink` apply to newly created pages — existing pages
-keep their own tag. The profile dir (`app_local_data_dir/amazon-profile`) is
-the session and is not configurable.
+## Querying your highlights (SilverBullet side)
+
+Everything the app writes is indexed by SilverBullet's Object Index — no
+space-side configuration needed. Paste these into any page (`${…}` blocks):
+
+```space-lua
+-- Every synced book page (the book tag from your preferences)
+${query[[from p = index.pages("kindle/book") order by p.name select p.name]]}
+
+-- All highlights tagged yellow (per-highlight color tags)
+${query[[from t = index.paragraphs("kindle/yellow") select t.page]]}
+
+-- Books annotated in 2026 (last_annotated is an indexed date)
+${query[[from p = index.pages("kindle/book") where p.last_annotated >= "2026-01-01" select p.title]]}
+```
+
+The dashboard page (`Kindle` by default) carries a **baked** live query
+collecting every page with the book tag — it renders in SilverBullet and
+stays readable as a plain table in GitHub/other renderers (Baked Sections).
+Below it, a static `## All books` link list is the fallback.
+
+`bookFilter: []` = all books; non-empty = only listed asins.
+`bookTag`/`authorPrefix`/`authorAsLink` apply to newly created pages — existing
+pages keep their own tag. `highlightTagPrefix` (empty = off) prefixes the
+Amazon highlight color as a queryable paragraph tag (`#kindle/yellow`).
+The profile dir (`app_local_data_dir/amazon-profile`) is the session and is
+not configurable.
 
 ## Debugging (CLI launches)
 
@@ -147,8 +194,12 @@ Under NixOS/Wayland, WebKitGTK may need a blank-window workaround:
    algorithm; `pages` merge byte-stable across re-renders.
 3. Launch app → sign in once → quit → relaunch → "Sign in" lands on the
    library without a login form (profile persistence). Sync →
-   `app_data_dir/pages/Kindle/*.md` exist with `^## h[0-9a-f]{8}_[lL]`
-   anchors; run again → pages byte-stable except `last_synced`.
+   `app_data_dir/pages/Kindle/*.md` exist with `> … [id: h[0-9a-f]{8}_l\d{6}]`
+   anchors and `#kindle/<color>` tag paragraphs; run again → pages
+   byte-stable except `last_synced`.
 4. Space side: `Kindle/<Book>` pages are plain markdown — edit a quote,
    re-sync → your quote byte-stable, `last_synced` advanced, no duplicated
    `# <title>`.
+5. SilverBullet: open the dashboard page — the baked query table lists the
+   book pages; `index.pages("kindle/book")` in any page returns them;
+   `index.paragraphs("kindle/yellow")` returns the yellow highlights.

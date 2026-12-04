@@ -43,6 +43,73 @@ struct SyncReport {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct CheckReport {
+    books: usize,
+    up_to_date: usize,
+    missing_pages: Vec<String>,
+    behind_pages: Vec<String>,
+    stale_pages: Vec<String>,
+}
+
+/// Read every book page from the space and compare its `[id: …]` anchors
+/// against the local cache: `missing` = page absent (never synced),
+/// `behind` = cache has highlights the page lacks (sync would add them),
+/// `stale` = page's `last_synced` older than the cache's `fetched_at`
+/// (page predates the latest download). Read-only; no writes.
+#[tauri::command]
+async fn check_up_to_date(app: AppHandle) -> Result<CheckReport, String> {
+    let state = app.state::<AppState>();
+    let _guard = state.sync_lock.lock().await;
+    let cfg = AppConfig::load(&state.dirs.config_dir);
+    let data = cache::load(&state.dirs.data_dir)
+        .ok_or_else(|| "no cached data yet — sign in or refresh first".to_string())?;
+    let fm = cfg.frontmatter.normalized();
+    let client = client(&state);
+    let mut missing = Vec::new();
+    let mut behind = Vec::new();
+    let mut stale = Vec::new();
+    let mut up_to_date = 0;
+    for book in &data.books {
+        let base = book_page_name(book, None, &fm);
+        let Some(text) = sb::read_page(&client, &base)
+            .await
+            .map_err(|e| format!("{base}: {e}"))?
+        else {
+            missing.push(book.title.clone());
+            continue;
+        };
+        let page_ids: std::collections::HashSet<String> = pages::page_ids(&text).into_iter().collect();
+        let missing_ids = book
+            .highlights
+            .iter()
+            .filter(|h| !page_ids.contains(&h.id))
+            .count();
+        if missing_ids > 0 {
+            behind.push(format!("{} (+{missing_ids} highlights)", book.title));
+            continue;
+        }
+        let synced = pages::fm_field(pages::frontmatter(&text), "last_synced");
+        match synced.as_deref() {
+            Some(s) if s < data.fetched_at.as_str() => stale.push(book.title.clone()),
+            _ => up_to_date += 1,
+        }
+    }
+    let report = CheckReport {
+        books: data.books.len(),
+        up_to_date,
+        missing_pages: missing,
+        behind_pages: behind,
+        stale_pages: stale,
+    };
+    info!(
+        "check: {} books, {} up to date, {} missing, {} behind, {} stale",
+        report.books, report.up_to_date, report.missing_pages.len(), report.behind_pages.len(), report.stale_pages.len()
+    );
+    Ok(report)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CacheSnapshot {
     fetched_at: String,
     books: Vec<BookBrief>,
@@ -180,7 +247,7 @@ async fn start_sync(app: AppHandle) -> Result<SyncReport, String> {
     info!("sync: pushing {} of {} cached books to {}", data.books.len(), total, cfg.space.base_url);
     debug!("sync: cache fetched_at={}, filter={:?}", data.fetched_at, cfg.amazon.book_filter);
 
-    // Render locally (preferences decide folder, tag, author links), merge
+    // Render locally (preferences decide folder, author links), merge
     // against the live page, conditional-PUT per page; the merge re-runs on
     // fresh text if the PUT hits a 412.
     let client = client(&state);
@@ -198,6 +265,7 @@ async fn start_sync(app: AppHandle) -> Result<SyncReport, String> {
             })
             .await
             .map_err(|e| e.to_string())?;
+        mirror(&state.dirs.pages_dir, &name, &final_text).map_err(|e| e.to_string())?;
         debug!("sync: pushed {name} ({} bytes)", final_text.len());
         pages += 1;
     }
@@ -264,7 +332,8 @@ fn main() {
             cache_state,
             refresh_data,
             test_connection,
-            start_sync
+            start_sync,
+            check_up_to_date
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kindle Sync");

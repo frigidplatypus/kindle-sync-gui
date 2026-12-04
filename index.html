@@ -7,57 +7,84 @@
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
-    <main>
+    <header id="topbar">
       <h1>Kindle Sync</h1>
-      <section id="preferences">
-        <h2>SilverBullet space</h2>
-        <label>Space URL
-          <input id="baseUrl" type="text" placeholder="https://host.example/notes" spellcheck="false" />
-        </label>
-        <label>API key
-          <input id="apiKey" type="password" placeholder="server API key" spellcheck="false" />
-        </label>
-        <fieldset id="frontmatter">
-          <legend>Front matter</legend>
-          <label>Book folder
-            <input id="bookFolder" type="text" placeholder="Kindle" spellcheck="false" />
-          </label>
-          <label>Dashboard page
-            <input id="dashboardPage" type="text" placeholder="Kindle" spellcheck="false" />
-          </label>
-          <label>Book tag
-            <input id="bookTag" type="text" placeholder="kindle/book" spellcheck="false" />
-          </label>
-          <label>Author page prefix
-            <input id="authorPrefix" type="text" placeholder="author/" spellcheck="false" />
-          </label>
-          <label class="check">
-            <input id="authorAsLink" type="checkbox" checked />
-            Author as wiki link
-          </label>
+      <p class="hint" id="headerInfo"></p>
+    </header>
+    <main>
+      <div id="rail">
+        <section id="space">
+          <h2>SilverBullet space</h2>
+          <div class="field">
+            <label for="baseUrl">Space URL</label>
+            <input id="baseUrl" type="text" placeholder="https://host.example/notes" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="apiKey">API key</label>
+            <input id="apiKey" type="password" placeholder="server API key" spellcheck="false" />
+          </div>
+          <div class="field-row">
+            <button id="testConn" type="button">Test connection</button>
+          </div>
+        </section>
+        <section id="frontmatterSection">
+          <h2>Front matter</h2>
+          <div class="grid2">
+            <div class="field">
+              <label for="bookFolder">Book folder</label>
+              <input id="bookFolder" type="text" placeholder="Kindle" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label for="dashboardPage">Dashboard page</label>
+              <input id="dashboardPage" type="text" placeholder="Kindle" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label for="bookTag">Book tag</label>
+              <input id="bookTag" type="text" placeholder="kindle/book" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label for="authorPrefix">Author page prefix</label>
+              <input id="authorPrefix" type="text" placeholder="author/" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label for="highlightTagPrefix">Highlight tag prefix</label>
+              <input id="highlightTagPrefix" type="text" placeholder="kindle/ (empty = off)" spellcheck="false" />
+            </div>
+            <label class="check">
+              <input id="authorAsLink" type="checkbox" checked />
+              Author as wiki link
+            </label>
+          </div>
           <p class="hint">
             Applies to new pages; existing pages keep their tag. Anchors
-            <code>## &lt;id&gt;</code> are the merge key and never change.
+            <code>[id: …]</code> are the merge key and never change.
           </p>
-        </fieldset>
-        <fieldset id="books">
-          <legend>Book filter (empty = all books)</legend>
-          <ul id="bookList"></ul>
-          <p class="hint" id="bookListEmpty">No local data yet — sign in to download.</p>
-        </fieldset>
-        <div class="row">
-          <button id="signIn" type="button">Sign in to Amazon</button>
-          <button id="refresh" type="button">Re-download from Amazon</button>
-          <button id="testConn" type="button">Test connection</button>
+        </section>
+      </div>
+      <section id="booksPane">
+        <div class="pane-head">
+          <h2>Book filter</h2>
+          <input id="bookSearch" type="search" placeholder="Search books…" spellcheck="false" />
         </div>
-      </section>
-      <section id="sync">
-        <button id="startSync" type="button" class="primary">Sync to SilverBullet</button>
-        <p id="status">Ready.</p>
-        <p class="hint" id="dataInfo"></p>
-        <p class="hint" id="lastSync"></p>
+        <ul id="bookList"></ul>
+        <p class="hint" id="bookListEmpty">No local data yet — sign in to download.</p>
+        <p class="hint" id="bookListCount"></p>
       </section>
     </main>
+    <footer id="actionbar">
+      <div class="actions-left">
+        <button id="signIn" type="button">Sign in to Amazon</button>
+        <button id="refresh" type="button">Re-download from Amazon</button>
+      </div>
+      <div class="actions-center">
+        <p id="status">Ready.</p>
+        <p class="hint" id="checkResult"></p>
+      </div>
+      <div class="actions-right">
+        <button id="checkUpToDate" type="button">Check up to date</button>
+        <button id="startSync" type="button" class="primary">Sync to SilverBullet</button>
+      </div>
+    </footer>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
