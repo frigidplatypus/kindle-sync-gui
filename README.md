@@ -1,3 +1,12 @@
+<!-- tailor:social-header:start -->
+<!-- tailor:social-header:end -->
+
+<!-- tailor:social-links:start -->
+<!-- tailor:social-links:end -->
+
+<!-- tailor:social-community:start -->
+<!-- tailor:social-community:end -->
+
 # Kindle Sync (Tauri desktop)
 
 Manual-launch desktop app: opens Amazon's Kindle notebook in a real WebKitGTK
@@ -219,3 +228,24 @@ is installed on the runner beyond Nix itself.
 5. SilverBullet: open the dashboard page — the baked query table lists the
    book pages; `index.pages("kindle/book")` in any page returns them;
    `index.tags()` filtered by `kindle/yellow` returns the yellow highlights.
+
+<!-- tailor:social-stats:start -->
+<!-- tailor:social-stats:end -->
+
+<!-- tailor:social-packages:start -->
+<!-- tailor:social-packages:end -->
+
+<!-- tailor:social-sponsors:start -->
+<!-- tailor:social-sponsors:end -->
+
+<!-- tailor:social-demo:start -->
+<!-- tailor:social-demo:end -->
+
+<!-- tailor:social-stars:start -->
+<!-- tailor:social-stars:end -->
+
+<!-- tailor:social-contributors:start -->
+<!-- tailor:social-contributors:end -->
+
+<!-- tailor:social-footer:start -->
+<!-- tailor:social-footer:end -->

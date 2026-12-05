@@ -334,7 +334,8 @@
         in
         {
           default = pkgs.mkShell {
-            packages = with pkgs; [
+            packages =
+              (with pkgs; [
               cargo
               rustc
               clippy
@@ -345,7 +346,7 @@
               nodejs_22
               pkg-config
               nix-prefetch
-            ];
+              ]) ++ (import ./nix/loader.nix { inherit pkgs; });
             buildInputs = linuxDeps pkgs ++ [ pkgs.cargo ];
             shellHook = ''
               export WEBKIT_DISABLE_COMPOSITING_MODE=1
@@ -357,6 +358,7 @@
               if ! rustup component list --installed 2>/dev/null | grep -q clippy; then
                 rustup component add clippy rustfmt rust-analysis 2>/dev/null || true
               fi
+              ${import ./nix/hooks.nix { inherit pkgs; }}
             '';
           };
         }
