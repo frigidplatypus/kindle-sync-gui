@@ -35,6 +35,9 @@ impl SbClient {
         Self {
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                // `.fs`/`.ping` are direct; never follow redirects — a
+                // cross-origin hop could carry the Bearer token onward.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("static client"),
             base: base_url.trim_end_matches('/').to_string(),
@@ -118,7 +121,10 @@ impl SbClient {
             let text = render(current.as_deref());
             match self.put(page, &text, etag.as_deref()).await {
                 Err(SbError::Conflict(_)) if attempt + 1 < ATTEMPTS => {
-                    warn!("412 on {page} (concurrent edit), re-merging ({}/{ATTEMPTS})", attempt + 2);
+                    warn!(
+                        "412 on {page} (concurrent edit), re-merging ({}/{ATTEMPTS})",
+                        attempt + 2
+                    );
                     continue;
                 }
                 other => other?,
@@ -173,9 +179,8 @@ fn revision_of(resp: &reqwest::Response) -> Option<String> {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
     };
-    header("x-silverbullet-revision").or_else(|| {
-        header("etag").map(|t| t.trim_matches('"').replace("sha256-typed:", "sha256:"))
-    })
+    header("x-silverbullet-revision")
+        .or_else(|| header("etag").map(|t| t.trim_matches('"').replace("sha256-typed:", "sha256:")))
 }
 
 #[cfg(test)]

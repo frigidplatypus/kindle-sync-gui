@@ -100,7 +100,6 @@ const EVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const NAV_THROTTLE: Duration = Duration::from_millis(500);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
-const PAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -372,7 +371,10 @@ pub struct Amazon;
 
 impl Amazon {
     /// Create (or fetch) the amazon webview with the persistent profile.
-    pub fn window(app: &AppHandle, profile_dir: &std::path::Path) -> Result<tauri::WebviewWindow, ScrapeError> {
+    pub fn window(
+        app: &AppHandle,
+        profile_dir: &std::path::Path,
+    ) -> Result<tauri::WebviewWindow, ScrapeError> {
         if let Some(w) = app.get_webview_window(WINDOW_LABEL) {
             return Ok(w);
         }
@@ -405,7 +407,8 @@ impl Amazon {
             .await
             .map_err(|_| ScrapeError::Driver("eval timed out".into()))?
             .map_err(|_| ScrapeError::Driver("eval callback dropped".into()))?;
-        serde_json::from_str(&raw).map_err(|e| ScrapeError::Driver(format!("bad eval payload {e}: {raw}")))
+        serde_json::from_str(&raw)
+            .map_err(|e| ScrapeError::Driver(format!("bad eval payload {e}: {raw}")))
     }
 
     /// Load the notebook document (blank hop: reused windows skip same-URL
@@ -413,10 +416,14 @@ impl Amazon {
     /// visible — WebKitGTK defers JS in hidden windows — so it stays mapped
     /// but click-through during the fetch phase, with a progress banner
     /// injected into the page.
-    pub async fn sign_in(app: &AppHandle, profile_dir: &std::path::Path) -> Result<DataFile, ScrapeError> {
+    pub async fn sign_in(
+        app: &AppHandle,
+        profile_dir: &std::path::Path,
+    ) -> Result<DataFile, ScrapeError> {
         let win = Self::window(app, profile_dir)?;
         win.show().map_err(|e| ScrapeError::Driver(e.to_string()))?;
-        win.set_focus().map_err(|e| ScrapeError::Driver(e.to_string()))?;
+        win.set_focus()
+            .map_err(|e| ScrapeError::Driver(e.to_string()))?;
         Self::load_notebook(&win).await?;
         // Discovery may need the user to sign in — keep the window reachable.
         let books = Self::discover(&win).await?;
@@ -544,10 +551,12 @@ impl Amazon {
     /// real document replacement (WebKit skips same-URL reloads).
     async fn load_notebook(win: &tauri::WebviewWindow) -> Result<(), ScrapeError> {
         let blank: Url = "about:blank".parse().expect("static url");
-        win.navigate(blank).map_err(|e| ScrapeError::Driver(e.to_string()))?;
+        win.navigate(blank)
+            .map_err(|e| ScrapeError::Driver(e.to_string()))?;
         tokio::time::sleep(POLL_INTERVAL).await;
         let start: Url = NOTEBOOK_URL.parse().expect("static url");
-        win.navigate(start).map_err(|e| ScrapeError::Driver(e.to_string()))?;
+        win.navigate(start)
+            .map_err(|e| ScrapeError::Driver(e.to_string()))?;
         Ok(())
     }
 
@@ -593,7 +602,10 @@ impl Amazon {
     }
 
     /// One book's highlights, deduped by the frozen `highlight_id` anchors.
-    async fn fetch_book(win: &tauri::WebviewWindow, asin: &str) -> Result<Vec<Highlight>, ScrapeError> {
+    async fn fetch_book(
+        win: &tauri::WebviewWindow,
+        asin: &str,
+    ) -> Result<Vec<Highlight>, ScrapeError> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut out: Vec<Highlight> = Vec::new();
         let page: RowsResult = Self::eval_json(win, &fetch_book_script(asin)).await?;
@@ -687,18 +699,34 @@ mod tests {
         ];
         for (js, selectors) in cases {
             for s in selectors {
-                assert!(js.contains(&format!("{s:?}")), "selector {s} missing from compiled JS");
+                assert!(
+                    js.contains(&format!("{s:?}")),
+                    "selector {s} missing from compiled JS"
+                );
             }
         }
-        assert!(lib.contains(NOTEBOOK_URL) && rows.contains(NOTEBOOK_URL), "scripts must fetch the live endpoint");
-        assert!(rows.contains("B0TEST"), "asin must compile into the fetch script");
+        assert!(
+            lib.contains(NOTEBOOK_URL) && rows.contains(NOTEBOOK_URL),
+            "scripts must fetch the live endpoint"
+        );
+        assert!(
+            rows.contains("B0TEST"),
+            "asin must compile into the fetch script"
+        );
     }
 
     #[test]
     fn page_scripts_self_catch() {
         // eval_with_callback swallows page exceptions; scripts must return {ok:false}
-        for js in [discover_script(), fetch_book_script("X"), page_report_script()] {
-            assert!(js.contains("try {") && js.contains("ok: false"), "no self-catch: {js}");
+        for js in [
+            discover_script(),
+            fetch_book_script("X"),
+            page_report_script(),
+        ] {
+            assert!(
+                js.contains("try {") && js.contains("ok: false"),
+                "no self-catch: {js}"
+            );
         }
     }
 
@@ -719,7 +747,11 @@ mod tests {
 
     #[test]
     fn signin_urls_detected() {
-        assert!(signed_out("https://www.amazon.com/ap/signin?openid.return=1"));
-        assert!(!signed_out("https://read.amazon.com/notebook?asin=B0ABC12345"));
+        assert!(signed_out(
+            "https://www.amazon.com/ap/signin?openid.return=1"
+        ));
+        assert!(!signed_out(
+            "https://read.amazon.com/notebook?asin=B0ABC12345"
+        ));
     }
 }

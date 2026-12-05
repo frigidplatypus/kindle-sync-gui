@@ -17,8 +17,31 @@ fn is_sep(ch: char) -> bool {
     ch.is_whitespace()
         || matches!(
             ch,
-            '/' | '\\' | ':' | ',' | ';' | '%' | '?' | '!' | '*' | '(' | ')' | '[' | ']' | '#'
-                | '&' | '=' | '<' | '>' | '@' | '\'' | '"' | '`' | '~' | '{' | '}' | '|'
+            '/' | '\\'
+                | ':'
+                | ','
+                | ';'
+                | '%'
+                | '?'
+                | '!'
+                | '*'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '#'
+                | '&'
+                | '='
+                | '<'
+                | '>'
+                | '@'
+                | '\''
+                | '"'
+                | '`'
+                | '~'
+                | '{'
+                | '}'
+                | '|'
         )
 }
 
@@ -93,7 +116,11 @@ pub fn fm_field(fm: Option<&str>, key: &str) -> Option<String> {
 /// Split a multi-author string ("A and B", "A, B, and C") into individual
 /// names; separators and stray punctuation are trimmed.
 fn author_names(name: &str) -> Vec<String> {
-    let cleaned = name.trim().replace("[[", "").replace("]]", "").replace('|', "-");
+    let cleaned = name
+        .trim()
+        .replace("[[", "")
+        .replace("]]", "")
+        .replace('|', "-");
     let mut out = Vec::new();
     for part in cleaned.split(" and ") {
         for piece in part.split(',') {
@@ -113,7 +140,10 @@ fn author_field(name: &str, cfg: &FrontmatterConfig) -> String {
     if names.is_empty() {
         "\"\"".to_string()
     } else if cfg.author_as_link {
-        let links: Vec<String> = names.iter().map(|n| format!("[[{}{n}]]", cfg.author_prefix)).collect();
+        let links: Vec<String> = names
+            .iter()
+            .map(|n| format!("[[{}{n}]]", cfg.author_prefix))
+            .collect();
         yaml_quote(&links.join(", "))
     } else {
         yaml_quote(&names.join(", "))
@@ -151,7 +181,10 @@ fn render_fm(book: &Book, fetched_at: &str, cfg: &FrontmatterConfig) -> String {
         format!("title: {}", yaml_quote(&book.title)),
         format!("author: {}", author_field(&book.author, cfg)),
         format!("cover: {}", yaml_quote(&book.cover_url)),
-        format!("last_annotated: {}", yaml_quote(&normalize_date(&book.last_annotated))),
+        format!(
+            "last_annotated: {}",
+            yaml_quote(&normalize_date(&book.last_annotated))
+        ),
         format!("highlights: {}", book.highlights.len()),
         format!("last_synced: {}", yaml_quote(fetched_at)),
         "---".to_string(),
@@ -169,7 +202,7 @@ fn author_display(name: &str, _cfg: &FrontmatterConfig) -> String {
 /// Optional `### <locator>` heading, quote with the merge id as a
 /// `[id: …]` attribute (invisible-ish metadata, not readable user data),
 /// optional note, optional standalone `#<prefix><color>` tag paragraph
-/// (SilverBullet indexes paragraph tags → highlights queryable by color).
+/// (the hashtag is indexed as a tag record → highlights queryable by color).
 /// The id owns the merge; everything else in a block is free text.
 fn render_block(h: &Highlight, cfg: &FrontmatterConfig) -> String {
     let mut out = String::new();
@@ -187,8 +220,8 @@ fn render_block(h: &Highlight, cfg: &FrontmatterConfig) -> String {
 }
 
 /// Standalone hashtag paragraph for the highlight's Amazon color, e.g.
-/// `#kindle/yellow` — a paragraph tag, queryable per the Tag docs. Empty
-/// prefix or missing color → nothing rendered.
+/// `#kindle/yellow` — indexed as a tag record (tag-only paragraphs are not
+/// indexed as paragraphs). Empty prefix or missing color → nothing rendered.
 fn color_tag(h: &Highlight, cfg: &FrontmatterConfig) -> Option<String> {
     let prefix = cfg.highlight_tag_prefix.trim();
     let color = h.color.as_deref()?.trim();
@@ -233,7 +266,11 @@ fn anchor_id(line: &str) -> Option<String> {
     let rest = rest.trim_end();
     let idx = rest.rfind("[id:")?;
     let rest = rest[idx + 4..].trim();
-    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+    if rest.is_empty()
+        || !rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
         return None;
     }
     Some(rest.to_string())
@@ -260,10 +297,7 @@ fn split_blocks(body: &str) -> (String, Vec<(String, String)>) {
         }
         blocks.push((id, block.join("\n").trim_end_matches('\n').to_string()));
     }
-    (
-        head.join("\n").trim_end_matches('\n').to_string(),
-        blocks,
-    )
+    (head.join("\n").trim_end_matches('\n').to_string(), blocks)
 }
 
 /// Merge ids present in a page (in page order): every `[id: h…]` attribute
@@ -335,39 +369,123 @@ pub fn render_book_page(
     format!("{}\n", parts.join("\n\n"))
 }
 
-/// Dashboard page: heading, sync stamp, a baked live query (collects pages
-/// carrying the book tag — the Aggregator Pages pattern), then one link per
-/// synced book as a fallback for renderers that don't run queries. The Lua
-/// `widgets.commandButton` line is gone — the app triggers syncs, not the
-/// space. An existing dashboard's lua-fence tail (`%%…%%`) is kept.
-pub fn render_dashboard(
-    data: &DataFile,
-    current: Option<&str>,
-    cfg: &FrontmatterConfig,
-) -> String {
+/// Dashboard page: heading, sync totals, then three baked live queries —
+/// the library table (title/author/annotated/highlights), the highlight-color
+/// breakdown (per-color paragraph counts), and the author rollup — each with
+/// a static fallback table for renderers that don't run queries (Baked
+/// Sections pattern). An existing dashboard's lua-fence tail (`%%…%%`) is
+/// kept.
+pub fn render_dashboard(data: &DataFile, current: Option<&str>, cfg: &FrontmatterConfig) -> String {
     let tag = tags_field(&cfg.book_tag);
-    let query = format!(
-        "<!--#lua query[[from p = index.pages(\"{tag}\") order by p.name select p.name]] -->\n\
-         | Book |\n| ---- |\n{rows}\
-         <!--/lua-->",
-        tag = tag,
-        rows = data
-            .books
-            .iter()
-            .map(|b| format!("| [[{}]] |", book_page_name(b, None, cfg)))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
+    let hl_prefix = cfg.highlight_tag_prefix.trim();
+    let total_hl: usize = data.books.iter().map(|b| b.highlights.len()).sum();
+
     let mut lines = vec![
         format!("# {}", cfg.dashboard_page),
         String::new(),
-        format!("Last sync {} ({} books).", data.fetched_at, data.books.len()),
+        format!(
+            "Last sync {} — {} books, {} highlights.",
+            data.fetched_at,
+            data.books.len(),
+            total_hl
+        ),
         String::new(),
-        query,
-        String::new(),
-        "## All books".to_string(),
+        "## Library".to_string(),
         String::new(),
     ];
+
+    // Live library table: one row per book page, most-recently-annotated
+    // first. `last_annotated` is an indexed date; `highlights` the count.
+    lines.push(format!(
+        "<!--#lua\nquery[[\n  from p = index.pages(\"{tag}\")\n  order by p.last_annotated desc nulls last\n  select {{\n    title = p.title,\n    author = p.author,\n    annotated = p.last_annotated,\n    highlights = p.highlights\n  }}\n]]\n-->"
+    ));
+    lines.push(String::new());
+    lines.push("| Book | Author | Last annotated | Highlights |".to_string());
+    lines.push("| ---- | ------ | -------------- | ---------- |".to_string());
+    for book in &data.books {
+        lines.push(format!(
+            "| [[{}]] | {} | {} | {} |",
+            book_page_name(book, None, cfg),
+            author_display(&book.author, cfg),
+            normalize_date(&book.last_annotated),
+            book.highlights.len()
+        ));
+    }
+    lines.push(String::new());
+    lines.push("<!--/lua-->".to_string());
+    lines.push(String::new());
+
+    // Color breakdown: tag records under the prefix, one per page occurrence
+    // (`index.tags()` = `{name, page, parent}` records; tag-only paragraphs
+    // are NOT indexed as paragraphs — the hashtag is the index surface).
+    if !hl_prefix.is_empty() {
+        lines.push("## Highlights by color".to_string());
+        lines.push(String::new());
+        lines.push(format!(
+            "<!--#lua\nquery[[\n  from t = index.tags()\n  where t.name:startsWith(\"{hl_prefix}\")\n  group by t.name\n  select {{\n    color = key,\n    occurrences = #group\n  }}\n  order by #group desc\n]]\n-->"
+        ));
+        lines.push(String::new());
+        lines.push("| Color | Pages |".to_string());
+        lines.push("| ----- | ----- |".to_string());
+        let mut colors: Vec<(&str, usize)> = Vec::new();
+        for book in &data.books {
+            let mut seen = std::collections::HashSet::new();
+            for h in &book.highlights {
+                if let Some(c) = h.color.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                    seen.insert(c);
+                }
+            }
+            for c in seen {
+                match colors.iter_mut().find(|(name, _)| *name == c) {
+                    Some((_, n)) => *n += 1,
+                    None => colors.push((c, 1)),
+                }
+            }
+        }
+        colors.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (color, count) in &colors {
+            lines.push(format!("| {color} | {count} |"));
+        }
+        lines.push(String::new());
+        lines.push("<!--/lua-->".to_string());
+        lines.push(String::new());
+    }
+
+    // Author rollup: pages per author, most-annotated authors first.
+    lines.push("## Authors".to_string());
+    lines.push(String::new());
+    // `author` frontmatter already carries the [[wikilink]] form when
+    // authorAsLink is on (the baked-section renderer parses it into a link);
+    // selecting the raw key keeps both modes correct.
+    lines.push(format!(
+        "<!--#lua\nquery[[\n  from p = index.pages(\"{tag}\")\n  group by p.author\n  select {{\n    author = key,\n    books = #group\n  }}\n  order by #group desc\n]]\n-->",
+        tag = tag
+    ));
+    lines.push(String::new());
+    lines.push("| Author | Books |".to_string());
+    lines.push("| ------ | ----- |".to_string());
+    let mut authors: Vec<(String, usize)> = Vec::new();
+    for book in &data.books {
+        for name in author_names(&book.author) {
+            match authors.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, n)) => *n += 1,
+                None => authors.push((name, 1)),
+            }
+        }
+    }
+    authors.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (name, count) in &authors {
+        lines.push(format!(
+            "| [[{prefix}{name}]] | {count} |",
+            prefix = cfg.author_prefix
+        ));
+    }
+    lines.push(String::new());
+    lines.push("<!--/lua-->".to_string());
+    lines.push(String::new());
+
+    lines.push("## All books".to_string());
+    lines.push(String::new());
     for book in &data.books {
         lines.push(format!("- [[{}]]", book_page_name(book, None, cfg)));
     }
@@ -435,7 +553,10 @@ mod tests {
         let page = render_book_page(&book(), "2026-01-01T00:00:00Z", None, &cfg());
         assert!(page.starts_with("---\ntags: kindle/book\nasin: \"B1\""));
         assert!(page.contains("author: \"[[author/Frank Herbert]]\""));
-        assert!(page.contains("last_annotated: \"2026-01-02\""), "ISO date stays");
+        assert!(
+            page.contains("last_annotated: \"2026-01-02\""),
+            "ISO date stays"
+        );
         assert!(page.contains("# Dune: Book One"));
         assert!(page.contains(&format!("> one [id: {}]", highlight_id("one", "1"))));
         assert!(page.contains(&format!("> two [id: {}]\n\nmine", highlight_id("two", "2"))));
@@ -455,8 +576,14 @@ mod tests {
         let mut b = book();
         b.highlights[0].color = None;
         let page = render_book_page(&b, "t", None, &cfg());
-        assert!(page.contains("#kindle/blue"), "other highlight still tagged");
-        assert!(!page.contains("#kindle/yellow"), "missing color renders nothing");
+        assert!(
+            page.contains("#kindle/blue"),
+            "other highlight still tagged"
+        );
+        assert!(
+            !page.contains("#kindle/yellow"),
+            "missing color renders nothing"
+        );
     }
 
     #[test]
@@ -530,7 +657,10 @@ mod tests {
         // is body inside the enclosing block and survives every merge.
         let created = render_book_page(&book(), "t1", None, &cfg());
         let id0 = highlight_id("one", "1");
-        let edited = created.replace(&format!("> one [id: {}]", id0), &format!("> one [id: {}]\n\n## my heading", id0));
+        let edited = created.replace(
+            &format!("> one [id: {}]", id0),
+            &format!("> one [id: {}]\n\n## my heading", id0),
+        );
         let merged = render_book_page(&book(), "t2", Some(&edited), &cfg());
         assert!(merged.contains("## my heading"), "user heading is body");
         let id = highlight_id("one", "1");
@@ -576,7 +706,9 @@ mod tests {
         let mut b = book();
         b.author = "J.R.R. Tolkien and Christopher Tolkien".into();
         let page = render_book_page(&b, "t", None, &cfg());
-        assert!(page.contains("author: \"[[author/J.R.R. Tolkien]], [[author/Christopher Tolkien]]\""));
+        assert!(
+            page.contains("author: \"[[author/J.R.R. Tolkien]], [[author/Christopher Tolkien]]\"")
+        );
         assert!(page.contains("## J.R.R. Tolkien, Christopher Tolkien"));
         let mut c = cfg();
         c.author_as_link = false;
@@ -590,12 +722,15 @@ mod tests {
 
     #[test]
     fn page_name_collisions_disambiguate_by_asin() {
-        assert_eq!(book_page_name(&book(), None, &cfg()), "Kindle/Dune-Book-One");
+        assert_eq!(
+            book_page_name(&book(), None, &cfg()),
+            "Kindle/Dune-Book-One"
+        );
         let other = Book {
             asin: "B2".into(),
             ..book()
         };
-        let existing = format!("---\nasin: \"B1\"\n---\nbook body\n");
+        let existing = "---\nasin: \"B1\"\n---\nbook body\n".to_string();
         assert_eq!(
             book_page_name(&other, Some(&existing), &cfg()),
             "Kindle/Dune-Book-One-B2"
@@ -607,20 +742,32 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_has_baked_query_and_keeps_tail() {
+    fn dashboard_has_baked_queries_and_keeps_tail() {
         let data = DataFile {
             fetched_at: "2026-01-01T00:00:00Z".into(),
             source: DataFile::source_notebook(),
             books: vec![book()],
         };
         let page = render_dashboard(&data, Some("# Kindle\n\n%%\nrequire\n%%\n"), &cfg());
-        assert!(page.starts_with("# Kindle\n\nLast sync 2026-01-01T00:00:00Z (1 books).\n\n"));
-        // Baked live query (Aggregator Pages pattern): marker + body + marker.
-        assert!(page.contains("<!--#lua query[[from p = index.pages(\"kindle/book\") order by p.name select p.name]] -->"));
-        assert!(page.contains("| [[Kindle/Dune-Book-One]] |"));
-        assert!(page.contains("<!--/lua-->"));
-        // Static fallback list below the query.
+        assert!(page.starts_with(
+            "# Kindle\n\nLast sync 2026-01-01T00:00:00Z — 1 books, 2 highlights.\n\n"
+        ));
+        // Library query: multi-field projection, ordered by last_annotated.
+        assert!(page.contains("from p = index.pages(\"kindle/book\")"));
+        assert!(page.contains("order by p.last_annotated desc nulls last"));
+        assert!(page.contains("title = p.title"));
+        assert!(page.contains("highlights = p.highlights"));
+        // Color query over tag records; author query over page author field.
+        assert!(page.contains("from t = index.tags()"));
+        assert!(page.contains("where t.name:startsWith(\"kindle/\")"));
+        assert!(page.contains("group by p.author"));
+        // Static fallback rows render the book with its data.
+        assert!(page.contains("| [[Kindle/Dune-Book-One]] | Frank Herbert | 2026-01-02 | 2 |"));
+        assert!(page.contains("| [[author/Frank Herbert]] | 1 |"));
         assert!(page.contains("## All books\n\n- [[Kindle/Dune-Book-One]]\n"));
+        // Every baked query is fenced and closed.
+        assert_eq!(page.matches("<!--#lua").count(), 3);
+        assert_eq!(page.matches("<!--/lua-->").count(), 3);
         assert!(page.contains("%%\nrequire\n%%\n"), "user tail preserved");
     }
 
@@ -640,6 +787,20 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_omits_color_section_when_prefix_empty() {
+        let data = DataFile {
+            fetched_at: "t".into(),
+            source: DataFile::source_notebook(),
+            books: vec![book()],
+        };
+        let mut c = cfg();
+        c.highlight_tag_prefix = String::new();
+        let page = render_dashboard(&data, None, &c);
+        assert!(!page.contains("## Highlights by color"));
+        assert!(!page.contains("index.tags()"));
+    }
+
+    #[test]
     fn page_ids_reads_anchors_from_a_rendered_page() {
         let page = render_book_page(&book(), "t", None, &cfg());
         let ids = page_ids(&page);
@@ -655,6 +816,12 @@ mod tests {
     fn page_ids_handles_legacy_anchors_and_ignores_fences() {
         let text = "---\ntags: kindle/book\n---\n\n%%h1a2b3c4_l000456%%\n\n> quote [id: h9f8a7b6c_l000123]\n\n```\n[id: fake]\n```\n";
         let ids = page_ids(text);
-        assert_eq!(ids, vec!["h1a2b3c4_l000456".to_string(), "h9f8a7b6c_l000123".to_string()]);
+        assert_eq!(
+            ids,
+            vec![
+                "h1a2b3c4_l000456".to_string(),
+                "h9f8a7b6c_l000123".to_string()
+            ]
+        );
     }
 }

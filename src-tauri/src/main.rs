@@ -22,10 +22,10 @@ use sb::SbClient;
 
 /// Resolved app directories, set once at setup.
 struct Dirs {
-    config_dir: PathBuf,  // config.json
-    pages_dir: PathBuf,   // mirror of the pushed pages (app_data_dir/pages)
-    data_dir: PathBuf,    // kindle-cache.json (downloaded highlights)
-    local_data: PathBuf,  // amazon-profile/ (the session)
+    config_dir: PathBuf, // config.json
+    pages_dir: PathBuf,  // mirror of the pushed pages (app_data_dir/pages)
+    data_dir: PathBuf,   // kindle-cache.json (downloaded highlights)
+    local_data: PathBuf, // amazon-profile/ (the session)
 }
 
 struct AppState {
@@ -78,7 +78,8 @@ async fn check_up_to_date(app: AppHandle) -> Result<CheckReport, String> {
             missing.push(book.title.clone());
             continue;
         };
-        let page_ids: std::collections::HashSet<String> = pages::page_ids(&text).into_iter().collect();
+        let page_ids: std::collections::HashSet<String> =
+            pages::page_ids(&text).into_iter().collect();
         let missing_ids = book
             .highlights
             .iter()
@@ -103,7 +104,11 @@ async fn check_up_to_date(app: AppHandle) -> Result<CheckReport, String> {
     };
     info!(
         "check: {} books, {} up to date, {} missing, {} behind, {} stale",
-        report.books, report.up_to_date, report.missing_pages.len(), report.behind_pages.len(), report.stale_pages.len()
+        report.books,
+        report.up_to_date,
+        report.missing_pages.len(),
+        report.behind_pages.len(),
+        report.stale_pages.len()
     );
     Ok(report)
 }
@@ -145,7 +150,10 @@ fn save_config(state: tauri::State<'_, AppState>, config: AppConfig) -> Result<(
     config.frontmatter = config.frontmatter.normalized();
     let result = config.save(&state.dirs.config_dir);
     if result.is_ok() {
-        debug!("config saved: space={}, folder={}", config.space.base_url, config.frontmatter.book_folder);
+        debug!(
+            "config saved: space={}, folder={}",
+            config.space.base_url, config.frontmatter.book_folder
+        );
     }
     result
 }
@@ -170,25 +178,37 @@ async fn sign_in(app: AppHandle) -> Result<CacheSnapshot, String> {
 fn snapshot_of(data: &model::DataFile) -> CacheSnapshot {
     CacheSnapshot {
         fetched_at: data.fetched_at.clone(),
-        books: data.books.iter().map(|b| BookBrief { asin: b.asin.clone(), title: b.title.clone() }).collect(),
+        books: data
+            .books
+            .iter()
+            .map(|b| BookBrief {
+                asin: b.asin.clone(),
+                title: b.title.clone(),
+            })
+            .collect(),
     }
 }
 
 fn cache_data(state: &AppState, data: model::DataFile) -> Result<CacheSnapshot, String> {
     let snapshot = snapshot_of(&data);
     cache::save(&state.dirs.data_dir, &data).map_err(|e| e.to_string())?;
-    info!("cached {} books ({})", snapshot.books.len(), snapshot.fetched_at);
+    info!(
+        "cached {} books ({})",
+        snapshot.books.len(),
+        snapshot.fetched_at
+    );
     Ok(snapshot)
 }
 
 #[tauri::command]
 fn cache_state(state: tauri::State<'_, AppState>) -> Option<CacheSnapshot> {
-    let snapshot = cache::load(&state.dirs.data_dir).map(|d| CacheSnapshot {
-        fetched_at: d.fetched_at,
-        books: d.books.iter().map(|b| BookBrief { asin: b.asin.clone(), title: b.title.clone() }).collect(),
-    });
+    let snapshot = cache::load(&state.dirs.data_dir).as_ref().map(snapshot_of);
     match &snapshot {
-        Some(s) => info!("cache_state: serving {} books ({}), no Amazon", s.books.len(), s.fetched_at),
+        Some(s) => info!(
+            "cache_state: serving {} books ({}), no Amazon",
+            s.books.len(),
+            s.fetched_at
+        ),
         None => warn!("cache_state: empty — no download yet"),
     }
     snapshot
@@ -238,14 +258,24 @@ async fn start_sync(app: AppHandle) -> Result<SyncReport, String> {
         data
     } else {
         let mut filtered = data;
-        filtered.books.retain(|b| cfg.amazon.book_filter.contains(&b.asin));
+        filtered
+            .books
+            .retain(|b| cfg.amazon.book_filter.contains(&b.asin));
         if filtered.books.is_empty() {
             return Err("no cached books match the configured filter".into());
         }
         filtered
     };
-    info!("sync: pushing {} of {} cached books to {}", data.books.len(), total, cfg.space.base_url);
-    debug!("sync: cache fetched_at={}, filter={:?}", data.fetched_at, cfg.amazon.book_filter);
+    info!(
+        "sync: pushing {} of {} cached books to {}",
+        data.books.len(),
+        total,
+        cfg.space.base_url
+    );
+    debug!(
+        "sync: cache fetched_at={}, filter={:?}",
+        data.fetched_at, cfg.amazon.book_filter
+    );
 
     // Render locally (preferences decide folder, author links), merge
     // against the live page, conditional-PUT per page; the merge re-runs on
@@ -276,7 +306,11 @@ async fn start_sync(app: AppHandle) -> Result<SyncReport, String> {
         .await
         .map_err(|e| e.to_string())?;
     mirror(&state.dirs.pages_dir, &fm.dashboard_page, &dashboard).map_err(|e| e.to_string())?;
-    debug!("sync: pushed {} ({} bytes)", fm.dashboard_page, dashboard.len());
+    debug!(
+        "sync: pushed {} ({} bytes)",
+        fm.dashboard_page,
+        dashboard.len()
+    );
     pages += 1;
 
     let report = SyncReport {
@@ -320,8 +354,8 @@ fn main() {
     // CLI launch debugging: `nix run .` / packaged binary print their boot
     // state to stderr; a GUI-only failure ("asset not found: index.html")
     // then self-diagnoses instead of showing a blank webview.
-    let verbose = std::env::var("KYNC_VERBOSE").is_ok()
-        || args.iter().any(|a| a == "-v" || a == "--verbose");
+    let verbose =
+        std::env::var("KYNC_VERBOSE").is_ok() || args.iter().any(|a| a == "-v" || a == "--verbose");
     let log = |msg: String| eprintln!("[kindle-sync-gui] {msg}");
     let context = tauri::generate_context!();
     if verbose {

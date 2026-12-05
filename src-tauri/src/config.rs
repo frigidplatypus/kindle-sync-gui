@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 /// App-owned config at `app_config_dir/config.json` (never the tauri store).
 /// Wire format is camelCase, matching the UI and the README; snake_case keys
 /// from earlier builds still load.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppConfig {
     pub space: SpaceConfig,
@@ -53,8 +53,8 @@ pub struct FrontmatterConfig {
     #[serde(alias = "author_as_link")]
     pub author_as_link: bool,
     /// Per-highlight tag prefix, e.g. `kindle/` → a standalone `#kindle/yellow`
-    /// paragraph under each highlight block (SilverBullet indexes paragraph
-    /// tags, so highlights are queryable by color). Empty → no tag lines.
+    /// paragraph under each highlight block (the hashtag is indexed as a tag
+    /// record, so highlights are queryable by color). Empty → no tag lines.
     #[serde(alias = "highlight_tag_prefix")]
     pub highlight_tag_prefix: String,
 }
@@ -73,15 +73,20 @@ impl Default for FrontmatterConfig {
 }
 
 impl FrontmatterConfig {
-    /// Trim slashes; empties fall back to defaults so paths stay valid.
+    /// Trim slashes; reject `..` segments (path-traversal guard for the
+    /// `.fs/` URL); empties fall back to defaults so paths stay valid.
     pub fn normalized(&self) -> Self {
-        let clean = |s: &str, fallback: &str| {
+        let clean = |s: &str, fallback: &str| -> String {
             let t = s.trim().trim_matches('/');
             if t.is_empty() {
-                fallback.to_string()
-            } else {
-                t.to_string()
+                return fallback.to_string();
             }
+            // A `..` segment would escape the space's file root when this
+            // becomes part of the `/.fs/<page>.md` URL. Refuse, don't mangle.
+            if t.split('/').any(|seg| seg == "..") {
+                return fallback.to_string();
+            }
+            t.to_string()
         };
         let d = Self::default();
         Self {
@@ -152,17 +157,6 @@ impl Default for SpaceConfig {
     }
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            space: SpaceConfig::default(),
-            amazon: AmazonConfig::default(),
-            frontmatter: FrontmatterConfig::default(),
-            ui: UiState::default(),
-        }
-    }
-}
-
 impl AppConfig {
     /// The webview profile IS the session (Amazon demands auth ≤1 h old).
     /// Fixed location, not user-configurable.
@@ -178,7 +172,10 @@ impl AppConfig {
         let path = Self::config_path(app_config_dir);
         match fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|err| {
-                eprintln!("config at {} unreadable ({err}), using defaults", path.display());
+                eprintln!(
+                    "config at {} unreadable ({err}), using defaults",
+                    path.display()
+                );
                 Self::default()
             }),
             Err(_) => Self::default(),
@@ -191,6 +188,17 @@ impl AppConfig {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        // The config holds the SilverBullet API key: owner-only, never the
+        // umask default (0644 would expose the bearer token to other users).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&path, &text).map_err(|e| e.to_string())?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
         fs::write(&path, text).map_err(|e| e.to_string())
     }
 }
@@ -258,7 +266,9 @@ mod tests {
 
         // profile dir is deterministic under local-data dir
         assert_eq!(
-            AppConfig::profile_dir(Path::new("/x/local")).display().to_string(),
+            AppConfig::profile_dir(Path::new("/x/local"))
+                .display()
+                .to_string(),
             "/x/local/amazon-profile"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -293,11 +303,13 @@ mod tests {
 
     #[test]
     fn space_url_canonicalizes() {
-        let n = |u: &str| SpaceConfig {
-            base_url: u.into(),
-            api_key: "k".into(),
-        }
-        .normalized();
+        let n = |u: &str| {
+            SpaceConfig {
+                base_url: u.into(),
+                api_key: "k".into(),
+            }
+            .normalized()
+        };
         assert_eq!(
             n("https://notes.fluffy-rooster.ts.net/notes/").base_url,
             "https://notes.fluffy-rooster.ts.net/notes"
@@ -307,6 +319,44 @@ mod tests {
             "https://notes.fluffy-rooster.ts.net/notes"
         );
         assert_eq!(n("localhost:3002").base_url, "http://localhost:3002");
-        assert_eq!(n("  http://localhost:3002  ").base_url, "http://localhost:3002");
+        assert_eq!(
+            n("  http://localhost:3002  ").base_url,
+            "http://localhost:3002"
+        );
+    }
+
+    #[test]
+    fn path_traversal_segments_are_rejected() {
+        let c = FrontmatterConfig {
+            book_folder: "../../etc".into(),
+            dashboard_page: "Kindle/../../secret".into(),
+            ..FrontmatterConfig::default()
+        }
+        .normalized();
+        assert_eq!(c.book_folder, "Kindle", ".. falls back to default");
+        assert_eq!(c.dashboard_page, "Kindle", ".. falls back to default");
+        // Legitimate nested paths still pass.
+        let ok = FrontmatterConfig {
+            book_folder: "Library/Books".into(),
+            ..FrontmatterConfig::default()
+        }
+        .normalized();
+        assert_eq!(ok.book_folder, "Library/Books");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_config_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        let _ = fs::remove_dir_all(&dir);
+        AppConfig::default().save(&dir).unwrap();
+        let mode = fs::metadata(dir.join("config.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "config.json must not be world-readable");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

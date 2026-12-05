@@ -104,7 +104,7 @@ headless fetcher + `Library/user/KindleSync.md` space page).
 - Highlight blocks: `> text [id: <id>]` anchor line (merge key), optional
   `### Page N|Location N` locator, optional note, optional standalone
   `#kindle/<color>` tag paragraph (Amazon highlight color → queryable
-  paragraph tag; `highlightTagPrefix` empty disables). Your own `#tag`
+  hashtag; `highlightTagPrefix` empty disables). Your own `#tag`
   lines are free text and survive every sync.
 - Internal scrape shape: `fixtures/kindle-highlights.sample.json`
   (`fetched_at`, `source:"read.amazon.com/notebook"`,
@@ -148,22 +148,26 @@ space-side configuration needed. Paste these into any page (`${…}` blocks):
 -- Every synced book page (the book tag from your preferences)
 ${query[[from p = index.pages("kindle/book") order by p.name select p.name]]}
 
--- All highlights tagged yellow (per-highlight color tags)
-${query[[from t = index.paragraphs("kindle/yellow") select t.page]]}
+-- All pages with a yellow highlight (per-highlight color tags; the hashtag
+-- is indexed as a tag record, not as a paragraph — tag-only paragraphs are
+-- skipped by the Object Index)
+${query[[from t = index.tags() where t.name == "kindle/yellow" select t.page]]}
 
 -- Books annotated in 2026 (last_annotated is an indexed date)
 ${query[[from p = index.pages("kindle/book") where p.last_annotated >= "2026-01-01" select p.title]]}
 ```
 
-The dashboard page (`Kindle` by default) carries a **baked** live query
-collecting every page with the book tag — it renders in SilverBullet and
-stays readable as a plain table in GitHub/other renderers (Baked Sections).
-Below it, a static `## All books` link list is the fallback.
+The dashboard page (`Kindle` by default) carries **baked** live queries —
+the library table (title/author/annotated/highlights, newest first), the
+color breakdown (tag records under the prefix), and the author rollup —
+each rendering in SilverBullet and staying readable as a plain table in
+GitHub/other renderers (Baked Sections). Below them, a static `## All
+books` link list is the fallback.
 
 `bookFilter: []` = all books; non-empty = only listed asins.
 `bookTag`/`authorPrefix`/`authorAsLink` apply to newly created pages — existing
 pages keep their own tag. `highlightTagPrefix` (empty = off) prefixes the
-Amazon highlight color as a queryable paragraph tag (`#kindle/yellow`).
+Amazon highlight color as a queryable hashtag (`#kindle/yellow`).
 The profile dir (`app_local_data_dir/amazon-profile`) is the session and is
 not configurable.
 
@@ -202,4 +206,4 @@ Under NixOS/Wayland, WebKitGTK may need a blank-window workaround:
    `# <title>`.
 5. SilverBullet: open the dashboard page — the baked query table lists the
    book pages; `index.pages("kindle/book")` in any page returns them;
-   `index.paragraphs("kindle/yellow")` returns the yellow highlights.
+   `index.tags()` filtered by `kindle/yellow` returns the yellow highlights.

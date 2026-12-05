@@ -21,6 +21,7 @@
         libsoup_3
         librsvg
         libappindicator-gtk3
+        zlib
       ];
 
       # Vanilla TS/Vite build. $out = { dist } only: the Rust package embeds
@@ -118,6 +119,10 @@
             packages = with pkgs; [
               cargo
               rustc
+              clippy
+              rustfmt
+              rust-analyzer
+              rustup
               cargo-tauri
               nodejs_22
               pkg-config
@@ -127,6 +132,13 @@
             shellHook = ''
               export WEBKIT_DISABLE_COMPOSITING_MODE=1
               export WEBKIT_DISABLE_DMABUF_RENDERER=1
+              # rustup toolchain binaries (cargo-clippy, rustfmt) need libz.
+              export LD_LIBRARY_PATH="${pkgs.zlib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              # nix cargo proxies to the rustup toolchain; ensure review
+              # components exist so `cargo clippy`/`cargo fmt` work.
+              if ! rustup component list --installed 2>/dev/null | grep -q clippy; then
+                rustup component add clippy rustfmt rust-analysis 2>/dev/null || true
+              fi
             '';
           };
         });

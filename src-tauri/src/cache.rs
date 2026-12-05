@@ -24,13 +24,19 @@ pub fn load(data_dir: &Path) -> Option<DataFile> {
     }
 }
 
-/// Atomic write (temp + rename): a crash mid-download never truncates the cache.
+/// Atomic write (temp + rename): a crash mid-download never truncates the
+/// cache. Owner-only: the cache holds the user's highlight/note text.
 pub fn save(data_dir: &Path, data: &DataFile) -> std::io::Result<()> {
     fs::create_dir_all(data_dir)?;
     let text = serde_json::to_string_pretty(data).map_err(std::io::Error::other)?;
     let file = path(data_dir);
     let tmp = file.with_extension("json.tmp");
     fs::write(&tmp, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
     fs::rename(&tmp, &file)
 }
 

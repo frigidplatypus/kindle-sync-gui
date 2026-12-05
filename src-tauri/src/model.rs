@@ -58,7 +58,9 @@ pub fn normalize_date(raw: &str) -> String {
         "%B %d %Y",
         "%d %B %Y",
     ] {
-        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&format!("{raw} 00:00:00"), &format!("{fmt} %T")) {
+        if let Ok(dt) =
+            chrono::NaiveDateTime::parse_from_str(&format!("{raw} 00:00:00"), &format!("{fmt} %T"))
+        {
             return dt.format("%Y-%m-%d").to_string();
         }
     }
@@ -87,7 +89,7 @@ pub fn highlight_id(text: &str, position: &str) -> String {
     format!("h{digest}_l{padded}")
 }
 
-pub fn hex_lower(bytes: &[u8]) -> String {
+fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -106,14 +108,22 @@ mod tests {
             "h9776f441_l000123",
         ),
         ("Process is better than product.", "", "hd603e5cc_l000000"),
-        ("Soft zone, hard work.", "Location 78 · page 12", "h4083d99c_l007812"),
+        (
+            "Soft zone, hard work.",
+            "Location 78 · page 12",
+            "h4083d99c_l007812",
+        ),
         ("highlight text", "000456", "h4f127ab5_l000456"),
     ];
 
     #[test]
     fn highlight_id_matches_python_predecessor() {
         for (text, position, expected) in VECTORS {
-            assert_eq!(&highlight_id(text, position), expected, "text={text:?} pos={position:?}");
+            assert_eq!(
+                &highlight_id(text, position),
+                expected,
+                "text={text:?} pos={position:?}"
+            );
         }
     }
 
@@ -140,18 +150,35 @@ mod tests {
         assert_eq!(normalize_date("Friday, April 19, 2013"), "2013-04-19");
         assert_eq!(normalize_date("October 24, 2021"), "2021-10-24");
         assert_eq!(normalize_date("  Monday, January 8, 2018  "), "2018-01-08");
-        assert_eq!(normalize_date("2026-01-02"), "2026-01-02", "ISO passes through");
-        assert_eq!(normalize_date("2026-01-02T00:00:00Z"), "2026-01-02T00:00:00Z");
+        assert_eq!(
+            normalize_date("2026-01-02"),
+            "2026-01-02",
+            "ISO passes through"
+        );
+        assert_eq!(
+            normalize_date("2026-01-02T00:00:00Z"),
+            "2026-01-02T00:00:00Z"
+        );
         assert_eq!(normalize_date(""), "");
-        assert_eq!(normalize_date("not a date"), "not a date", "unparseable stays loud");
+        assert_eq!(
+            normalize_date("not a date"),
+            "not a date",
+            "unparseable stays loud"
+        );
     }
 
     fn regex_shape(id: &str) -> bool {
         // ^h[0-9a-f]{8}_l\d{6}$ without pulling regex in
-        let Some(rest) = id.strip_prefix('h') else { return false };
-        let Some((digest, tail)) = rest.split_once("_l") else { return false };
+        let Some(rest) = id.strip_prefix('h') else {
+            return false;
+        };
+        let Some((digest, tail)) = rest.split_once("_l") else {
+            return false;
+        };
         digest.len() == 8
-            && digest.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            && digest
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
             && tail.len() == 6
             && tail.bytes().all(|b| b.is_ascii_digit())
     }
