@@ -61,6 +61,24 @@
           '';
         };
 
+      # Desktop entry referencing the installed binary/icon (absolute store
+      # paths so it works from any profile install).
+      desktopEntry =
+        pkgs:
+        pkgs.writeTextFile {
+          name = "kindle-sync-gui.desktop";
+          text = ''
+            [Desktop Entry]
+            Type=Application
+            Name=Kindle Sync
+            Comment=Desktop Kindle notebook to SilverBullet sync
+            Exec=kindle-sync-gui
+            Icon=kindle-sync-gui
+            Terminal=false
+            Categories=Utility;
+            StartupWMClass=kindle-sync-gui
+          '';
+        };
       package =
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
@@ -112,7 +130,13 @@
                   pkgs.dbus
                 ]
               }
+
+            # Desktop entry + icon so GNOME/other DEs find the app.
+            install -Dm644 ${desktopEntry pkgs} $out/share/applications/kindle-sync-gui.desktop
+            install -Dm644 ${./assets/icon.png} $out/share/icons/hicolor/512x512/apps/kindle-sync-gui.png
           '';
+
+          passthru.desktopFile = desktopEntry pkgs;
 
           doCheck = true;
         };
@@ -182,7 +206,7 @@
         let
           tools = appimageTools { inherit system pkgs; };
           bin = package pkgs;
-          icon = ./src-tauri/icons/icon.png;
+          icon = ./assets/icon.png;
           arch = if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64";
         in
         pkgs.stdenv.mkDerivation {
