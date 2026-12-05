@@ -1,4 +1,7 @@
 <!-- tailor:social-header:start -->
+<p align="center">
+  <a href="https://github.com/frigidplatypus/kindle-to-silverbullet"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/frigidplatypus/kindle-to-silverbullet/social-assets/hero-dark.svg"><img src="https://raw.githubusercontent.com/frigidplatypus/kindle-to-silverbullet/social-assets/hero-light.svg" alt="kindle-to-silverbullet"></picture></a>
+</p>
 <!-- tailor:social-header:end -->
 
 <!-- tailor:social-links:start -->
@@ -230,6 +233,9 @@ is installed on the runner beyond Nix itself.
    `index.tags()` filtered by `kindle/yellow` returns the yellow highlights.
 
 <!-- tailor:social-stats:start -->
+<p align="center">
+  <a href="https://github.com/frigidplatypus/kindle-to-silverbullet/pulse"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/frigidplatypus/kindle-to-silverbullet/social-assets/stats-dark.svg"><img src="https://raw.githubusercontent.com/frigidplatypus/kindle-to-silverbullet/social-assets/stats-light.svg" alt="kindle-to-silverbullet statistics"></picture></a>
+</p>
 <!-- tailor:social-stats:end -->
 
 <!-- tailor:social-packages:start -->
@@ -242,10 +248,19 @@ is installed on the runner beyond Nix itself.
 <!-- tailor:social-demo:end -->
 
 <!-- tailor:social-stars:start -->
+<p align="center">
+  <a href="https://github.com/frigidplatypus/kindle-to-silverbullet"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/frigidplatypus/kindle-to-silverbullet/social-assets/stars-dark.svg"><img src="https://raw.githubusercontent.com/frigidplatypus/kindle-to-silverbullet/social-assets/stars-light.svg" alt="kindle-to-silverbullet star history"></picture></a>
+</p>
 <!-- tailor:social-stars:end -->
 
 <!-- tailor:social-contributors:start -->
+<p align="center">
+  <a href="https://github.com/frigidplatypus/kindle-to-silverbullet/graphs/contributors"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/frigidplatypus/kindle-to-silverbullet/social-assets/contributors-dark.svg"><img src="https://raw.githubusercontent.com/frigidplatypus/kindle-to-silverbullet/social-assets/contributors-light.svg" alt="kindle-to-silverbullet contributors"></picture></a>
+</p>
 <!-- tailor:social-contributors:end -->
 
 <!-- tailor:social-footer:start -->
+<p align="center">
+  <a href="https://tailor.wimpys.world"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/frigidplatypus/kindle-to-silverbullet/social-assets/footer-dark.svg"><img src="https://raw.githubusercontent.com/frigidplatypus/kindle-to-silverbullet/social-assets/footer-light.svg" alt="Fitted by Tailor"></picture></a>
+</p>
 <!-- tailor:social-footer:end -->
