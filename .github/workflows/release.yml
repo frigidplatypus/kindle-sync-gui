@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    name: Build AppImage (x86_64-linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v16
+
+      - name: Build AppImage
+        run: nix build .#packages.x86_64-linux.appimage --print-build-logs
+
+      - name: Collect artifact
+        run: |
+          mkdir -p dist
+          cp "$(readlink -f result)/bin/"*.AppImage dist/
+          ls -la dist/
+
+      - name: Upload to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.AppImage
+        env:
+          GITHUB_TOKEN: *** secrets.GITHUB_TOKEN)
+
+      - name: Upload artifact (workflow_dispatch)
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: kindle-sync-appimage
+          path: dist/*.AppImage

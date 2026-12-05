@@ -183,13 +183,25 @@ Example: `KYNC_LOG=debug nix develop -c cargo tauri dev`.
 ## Build
 
 ```sh
-nix build                 # packaged binary (WebKitGTK stack, see flake.nix)
-nix develop -c cargo tauri build --no-bundle   # smoke build in dev shell
+nix build                                        # packaged binary (WebKitGTK stack)
+nix build .#packages.x86_64-linux.appimage       # self-contained AppImage
+nix develop -c cargo tauri build --no-bundle     # smoke build in dev shell
 ```
+
+The AppImage bundles the binary, all shared libraries (WebKitGTK, GTK, etc.),
+and a pinned type-2 runtime. Run it directly: `./result/bin/*.AppImage` or
+extract with `--appimage-extract`. No installation needed.
 
 Under NixOS/Wayland, WebKitGTK may need a blank-window workaround:
 `WEBKIT_DISABLE_COMPOSITING_MODE=1 WEBKIT_DISABLE_DMABUF_RENDERER=1`
 (the dev shell exports both already).
+
+## Release
+
+Push a tag matching `v*` (e.g. `v0.1.0`) to trigger the GitHub Actions
+workflow, which builds the AppImage on `ubuntu-24.04` and attaches it to the
+release. The workflow uses Nix for reproducible builds; no external tooling
+is installed on the runner beyond Nix itself.
 
 ## Verify (dev loop, from repo root)
 
