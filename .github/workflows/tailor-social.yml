@@ -38,44 +38,13 @@ jobs:
           persist-credentials: false
 
       - name: Install tailor
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          tag="$(
-            curl --fail --silent --show-error --location \
-              -H 'Accept: application/vnd.github+json' \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              https://api.github.com/repos/wimpysworld/tailor/releases/latest \
-              | python3 -c \
-                'import json, sys; print(json.load(sys.stdin)["tag_name"])'
-          )"
-          version="${tag#v}"
-          case "$(uname -m)" in
-            x86_64|amd64) arch='amd64' ;;
-            aarch64|arm64) arch='arm64' ;;
-            *)
-              echo "Unsupported architecture: $(uname -m)" >&2
-              exit 1
-              ;;
-          esac
-          archive="tailor_${version}_${arch}.tar.gz"
-          checksums="tailor_${version}_checksums.txt"
-          base_url="https://github.com/wimpysworld/tailor/releases/download/${tag}"
-          tmp_dir="$(mktemp -d)"
-          trap 'rm -rf "${tmp_dir}"' EXIT
-          curl --fail --silent --show-error --location --retry 5 \
-            --output "${tmp_dir}/${archive}" "${base_url}/${archive}"
-          curl --fail --silent --show-error --location --retry 5 \
-            --output "${tmp_dir}/${checksums}" "${base_url}/${checksums}"
-          (
-            cd "${tmp_dir}"
-            grep -F "  ${archive}" "${checksums}" | sha256sum --check -
-            tar -xzf "${archive}" tailor
-          )
-          install -Dm755 "${tmp_dir}/tailor" "${RUNNER_TEMP}/bin/tailor"
-          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+          # Commit-pinned nix install: releases lag flake HEAD and lack
+          # settings (e.g. pull_request_creation_policy) this config uses.
+          nix profile install 'github:wimpysworld/tailor/88101caf2db59635b43a78ce62d63362e1ad14ab#tailor'
+          echo "${HOME}/.nix-profile/bin" >> "${GITHUB_PATH}"
 
       - name: Generate and publish social assets
         env:
