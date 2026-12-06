@@ -367,7 +367,7 @@
               rust-analyzer
               rustup
               cargo-tauri
-              nodejs_22
+              nodejs_24
               pkg-config
               nix-prefetch
               ]) ++ (import ./nix/loader.nix { inherit pkgs; });
