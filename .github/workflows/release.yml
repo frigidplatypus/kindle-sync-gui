@@ -60,7 +60,7 @@ jobs:
       - name: Build Tauri app (NSIS + portable)
         uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: *** secrets.GITHUB_TOKEN)
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           args: --bundles nsis --ci
 
